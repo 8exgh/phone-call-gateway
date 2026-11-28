@@ -276,6 +276,11 @@ describe('cloning the owner\'s own voice', () => {
     expect(preview.bytes.toString()).toBe(`mp3:cloneVoice000001:${ENROLLMENT_AUDITION}`);
     expect((await call(gw, 'POST', '/voice-config', { token, body: { voice: 'mine' } })).status).toBe(400);
 
+    // An empty POST is accepted whatever content type a proxy stamps on it; unknown content is not.
+    const stamped = (body?: string) =>
+      fetch(`${gw.baseUrl}/voice-clone/confirm`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/octet-stream' }, body });
+    expect((await stamped('junk')).status).toBe(415);
+    expect((await stamped()).status).toBe(200);
     const confirmed = await call(gw, 'POST', '/voice-clone/confirm', { token });
     expect(confirmed.json.clone).toEqual(expect.objectContaining({ status: 'active', isDefault: true }));
     const listed = await call(gw, 'GET', '/voices', { token });
