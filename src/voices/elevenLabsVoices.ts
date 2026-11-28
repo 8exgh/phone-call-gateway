@@ -100,6 +100,8 @@ export class ElevenLabsVoices implements VoiceSource {
         next_page_token?: string;
       };
       for (const v of body.voices ?? []) {
+        // A voice cloned from a person belongs to that person's client alone (it is offered to them as "mine").
+        if (v.category === 'cloned') continue;
         const labels = v.labels ?? {};
         // A library voice saved to the account is still a library voice (unusable on a free plan).
         if (v.category === 'professional' || v.category === 'famous' || v.category === 'high_quality') fromLibrary.add(`elevenlabs:${v.voice_id}`);

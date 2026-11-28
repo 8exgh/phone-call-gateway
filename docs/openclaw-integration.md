@@ -124,6 +124,60 @@ An id the gateway does not know never fails the call: the default voice is used 
 the `202` response carries a `warnings` entry saying so. The response always includes
 the `voice` actually used.
 
+### Your owner's own voice
+
+Your owner can have their own voice cloned; afterwards your calls speak in it. Only do
+this when the owner asks for it in your private chat with them, and only for the owner's
+own voice.
+
+`GET /voice-clone` says what is possible:
+
+```json
+{
+  "available": true,
+  "clone": null,
+  "inProgress": false,
+  "methods": {
+    "call": { "available": true, "to": "number ending 8081", "about": "a call of about three minutes; …" },
+    "recording": { "available": true, "seconds": { "minimum": 30, "recommended": "60 to 90" }, "formats": ["ogg", "mp3", "m4a", "wav", "webm", "flac"] }
+  }
+}
+```
+
+Offer the owner the methods that are available and let them choose:
+
+**A call.** `POST /voice-clone {"method": "call"}` phones the owner at the number on file
+(shown masked in `methods.call.to`; you cannot supply a number, the operator sets it). A
+guide asks them to agree, has them talk for about a minute, builds the voice, then speaks
+to them in it and asks whether to keep it, try again or discard it. The `202` has a
+`statusUrl`: poll it until `status` is `ended`, then `GET /voice-clone`. Its `lastAttempt.result`
+is `kept` (the voice is now your default), `undecided` (the voice exists but they did not
+say: play them the preview and ask), `discarded`, `no consent given`, `failed`, or
+`ended before a voice was made`.
+
+**A recording.** `POST /voice-clone {"method": "recording"}` returns a `phrase` (valid for
+30 minutes). Ask the owner for one voice recording of 60 to 90 seconds that **begins with
+that phrase, read word for word**, and then carries on with them talking naturally about
+anything. Send the audio file itself as the request body of `POST /voice-clone/recording`
+with its `Content-Type` (`audio/ogg`, `audio/mpeg`, `audio/mp4`, `audio/wav`, `audio/webm`,
+`audio/flac`). A `422` says what was wrong (the phrase was not heard, too little speech, or
+the speech provider refused the recording): tell the owner and ask again, or offer the call.
+A `201` means the voice exists but is `pending`: download `GET /voice-clone/preview` (an MP3),
+send it to the owner, and then `POST /voice-clone/confirm` if they want it or
+`DELETE /voice-clone` if they do not.
+
+Once kept, the voice is your default for calls in both directions and appears in
+`GET /voices` as `mine`:
+
+- another voice for one call: `"voice": "<id>"` in the call body; your own on one call: `"voice": "mine"`
+- another default: `POST /voice-config {"voice": "<id>"}`; back to the owner's voice: `POST /voice-config {"voice": "mine"}`
+- delete the cloned voice for good: `DELETE /voice-clone`
+
+On every call in the owner's voice the gateway makes the opening line say that an AI
+assistant is speaking (it adds "I'm an AI assistant." unless your `openingLine` already
+says so), and the voice agent will not claim to be the owner. Write openings that fit:
+`"Hi, this is Sam's AI assistant calling to book a table."`
+
 Immediate `202` response:
 
 ```json

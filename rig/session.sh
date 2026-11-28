@@ -5,6 +5,7 @@
 #
 #   rig/session.sh up        start tunnels, point the agent test number at the gateway tunnel
 #   rig/session.sh gateway   (re)start the local gateway with the current working tree
+#                            (RIG_ADMIN_KEY=<key> runs it with client accounts, as rig/clone.ts needs)
 #   rig/session.sh caller    robot caller's tunnel only (to grade a deployed gateway)
 #   rig/session.sh down      stop everything and clear the test numbers' webhooks
 set -euo pipefail
@@ -41,7 +42,7 @@ start_gateway() {
   . "$STATE/session.env"
   stop_gateway
   ( cd "$ROOT" && MODE=live PORT=$GW_PORT PUBLIC_WSS_URL="${RIG_GATEWAY_PUBLIC/https:/wss:}" DATA_DIR="$STATE/data" \
-      TWILIO_FROM_NUMBER="$AGENT_NUMBER" ADMIN_API_KEY= \
+      TWILIO_FROM_NUMBER="$AGENT_NUMBER" ADMIN_API_KEY="${RIG_ADMIN_KEY:-}" \
       setsid nohup node --import tsx src/index.ts > "$STATE/gateway.log" 2>&1 < /dev/null & )
   for _ in $(seq 1 40); do curl -s -m 2 "http://127.0.0.1:$GW_PORT/health" >/dev/null 2>&1 && { echo "gateway up on :$GW_PORT"; return 0; }; sleep 0.5; done
   echo "gateway failed to start:" >&2; tail -20 "$STATE/gateway.log" >&2; return 1
@@ -57,6 +58,7 @@ RIG_GATEWAY_LOCAL=http://127.0.0.1:$GW_PORT
 RIG_CALLER_PORT=$CALLER_PORT
 RIG_AGENT_NUMBER=$AGENT_NUMBER
 RIG_CALLER_NUMBER=$CALLER_NUMBER
+RIG_CALLER_SID=$CALLER_SID
 ENV
     start_gateway
     echo "waiting for $GW_URL to resolve publicly..."
@@ -75,6 +77,7 @@ RIG_CALLER_PUBLIC=$CALLER_URL
 RIG_CALLER_PORT=$CALLER_PORT
 RIG_AGENT_NUMBER=$AGENT_NUMBER
 RIG_CALLER_NUMBER=$CALLER_NUMBER
+RIG_CALLER_SID=$CALLER_SID
 ENV
     echo "caller tunnel up: $CALLER_URL"
     ;;
@@ -82,6 +85,7 @@ ENV
     stop_gateway || true
     docker rm -f pgw-rig-gateway pgw-rig-caller >/dev/null 2>&1 || true
     echo "agent number webhook cleared: HTTP $(voice_url $AGENT_SID "")"
+    echo "caller number webhook cleared: HTTP $(voice_url $CALLER_SID "")"
     rm -f "$STATE/session.env"; echo "session down"
     ;;
   *) echo "usage: $0 up|gateway|caller|down" >&2; exit 2 ;;

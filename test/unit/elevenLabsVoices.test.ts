@@ -16,6 +16,8 @@ const ACCOUNT = {
     { voice_id: 'EXAVITQu4vr4xnSDxMaL', name: 'Sarah - Mature, Reassuring, Confident', category: 'premade', preview_url: 'https://cdn.example/sarah.mp3', labels: { accent: 'american', gender: 'female', age: 'young', descriptive: 'professional', use_case: 'entertainment_tv' } },
     { voice_id: 'JBFqnCBsd6RMkjVDRZzb', name: 'George - Warm, Captivating Storyteller', category: 'premade', preview_url: 'https://cdn.example/george.mp3', labels: { accent: 'british', gender: 'male', age: 'middle_aged' } },
     { voice_id: 'SAz9YHcvj6GT2YYXdXww', name: 'River', category: 'premade', labels: { accent: 'american', gender: 'neutral', age: 'old' } },
+    // Somebody's own cloned voice: theirs alone, never part of the shared catalog.
+    { voice_id: 'clonedOwnerVoice00001', name: 'pgw alpha-1a2b', category: 'cloned', labels: {} },
   ],
   has_more: false,
 };
@@ -40,6 +42,12 @@ function source(tier: string | null, calls: string[] = []) {
 }
 
 describe('ElevenLabsVoices', () => {
+  it('never lists or finds a voice cloned from a person', async () => {
+    const voices = source('creator');
+    expect((await voices.list({})).some((v) => v.id.includes('clonedOwnerVoice'))).toBe(false);
+    expect(await voices.find('elevenlabs:clonedOwnerVoice00001')).toBeUndefined();
+  });
+
   it("describes the account's voices by gender, accent and age", async () => {
     const voices = await source('free').list({});
     expect(voices).toEqual([

@@ -34,11 +34,14 @@ export async function startGateway(
     /** Run server-side conversations on the realtime engine (with a test socket). */
     realtime?: Parameters<typeof buildServer>[0]['realtime'];
     voiceSources?: Parameters<typeof buildServer>[0]['voiceSources'];
+    voiceCloning?: Parameters<typeof buildServer>[0]['voiceCloning'];
+    /** Real-time pacing of the fake caller's audio (default 0: as fast as possible). */
+    framePacingMs?: number;
     dryAreaCodes?: string[];
   } = {},
 ): Promise<Gateway> {
   const script = opts.script ?? defaultCallerScript;
-  const twilioApi = new FakeTwilioApi({ script, framePacingMs: 0, dryAreaCodes: opts.dryAreaCodes });
+  const twilioApi = new FakeTwilioApi({ script, framePacingMs: opts.framePacingMs ?? 0, dryAreaCodes: opts.dryAreaCodes });
   const app = await buildServer(
     {
       twilioApi,
@@ -48,6 +51,7 @@ export async function startGateway(
       webhookValidator: opts.webhookValidator,
       ...(opts.realtime ? { realtime: opts.realtime } : {}),
       voiceSources: opts.voiceSources,
+      ...(opts.voiceCloning ? { voiceCloning: opts.voiceCloning } : {}),
     },
     // Fresh event-store dir per gateway so tests never share state or touch ./data.
     { ttsVoice: 'alloy', dataDir: mkdtempSync(path.join(tmpdir(), 'pgw-test-')), ...opts.serverConfig },

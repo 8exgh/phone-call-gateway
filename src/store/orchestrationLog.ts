@@ -44,6 +44,8 @@ export interface OrchestrationRecord {
   to: string;
   from: string;
   goal: string;
+  /** Set for calls that are not ordinary conversations (e.g. "voice-enrollment"). */
+  kind?: string;
   status: 'running' | 'ended' | 'failed';
   reason?: string;
   /** Mid-call tool invocations awaiting (or given) external fulfillment. */
@@ -206,6 +208,7 @@ export class OrchestrationLog {
     to: string;
     from: string;
     goal: string;
+    kind?: string;
   }): OrchestrationRecord {
     this.ensureLoaded();
     this.appendAndApply(opts.id, 'orchestration.started', {

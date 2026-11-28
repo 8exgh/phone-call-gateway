@@ -15,6 +15,8 @@ import { openAiRealtimeSocketFactory } from './realtime/realtimeSocket';
 import { elevenLabsTtsFactory } from './speech/elevenLabsTts';
 import { openAiWordSpotterFactory } from './realtime/wordSpotter';
 import { ElevenLabsVoices } from './voices/elevenLabsVoices';
+import { ElevenLabsCloner } from './voices/voiceClones';
+import OpenAI, { toFile } from 'openai';
 
 export function buildDeps(config: AppConfig, opts: { framePacingMs?: number } = {}): ServerDeps {
   if (config.mode === 'live') {
@@ -55,7 +57,18 @@ export function buildDeps(config: AppConfig, opts: { framePacingMs?: number } = 
           }
         : {}),
       ...(config.voiceEngine === 'realtime' && config.elevenLabsApiKey
-        ? { voiceSources: [new ElevenLabsVoices(config.elevenLabsApiKey)] }
+        ? {
+            voiceSources: [new ElevenLabsVoices(config.elevenLabsApiKey)],
+            voiceCloning: {
+              provider: new ElevenLabsCloner(config.elevenLabsApiKey, config.elevenLabsModel),
+              guideVoice: config.voiceCloneGuideVoice,
+              transcribe: async (audio: Buffer, filename: string): Promise<string> => {
+                const openai = new OpenAI({ apiKey: config.openAiApiKey! });
+                const result = await openai.audio.transcriptions.create({ model: 'gpt-transcribe', file: await toFile(audio, filename) });
+                return result.text;
+              },
+            },
+          }
         : {}),
       // Signature validation needs the account auth token; with API-key-only
       // auth the webhook is accepted unverified.

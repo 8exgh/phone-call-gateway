@@ -34,6 +34,11 @@ const envSchema = z.object({
   /** Enables ElevenLabs voices (ids "elevenlabs:<voice_id>") for the realtime engine. */
   ELEVENLABS_API_KEY: z.string().optional(),
   ELEVENLABS_MODEL: z.string().default('eleven_flash_v2_5'),
+  /**
+   * The ElevenLabs voice that conducts voice-cloning calls ("elevenlabs:<voice_id>").
+   * Cloning itself is on whenever ElevenLabs voices are (realtime engine + API key).
+   */
+  VOICE_CLONE_GUIDE_VOICE: z.string().regex(/^elevenlabs:[A-Za-z0-9]{10,40}$/).default('elevenlabs:EXAVITQu4vr4xnSDxMaL'),
   /** JSON object overriding turn-taking timings (see TurnTuning), e.g. {"speculateAfterMs":160}. */
   VOICE_TUNING: z.string().optional(),
   /** Standing goal for answering incoming calls; empty = reject incoming calls. */
@@ -96,6 +101,7 @@ export interface AppConfig {
   realtimeVoice: string;
   elevenLabsApiKey?: string;
   elevenLabsModel: string;
+  voiceCloneGuideVoice: string;
   /** Turn-taking overrides for the realtime engine. */
   voiceTuning?: Record<string, number>;
 }
@@ -153,6 +159,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     realtimeVoice: parsed.REALTIME_VOICE,
     elevenLabsApiKey: parsed.ELEVENLABS_API_KEY || undefined,
     elevenLabsModel: parsed.ELEVENLABS_MODEL,
+    voiceCloneGuideVoice: parsed.VOICE_CLONE_GUIDE_VOICE,
     voiceTuning: parseTuning(parsed.VOICE_TUNING),
   };
 }
