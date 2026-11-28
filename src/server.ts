@@ -412,6 +412,12 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
   await app.register(formbody);
   // A voice recording arrives as the raw request body.
   app.addContentTypeParser(/^audio\//, { parseAs: 'buffer', bodyLimit: RECORDING_MAX_BYTES }, (_req, body, done) => done(null, body));
+  // A POST with nothing in it (POST /voice-clone/confirm) is fine whatever content type a
+  // proxy stamps on it; an unknown type with something in it is still refused.
+  app.addContentTypeParser('*', { parseAs: 'buffer' }, (_req, body, done) => {
+    if (body.length === 0) return done(null, undefined);
+    done(Object.assign(new Error('Unsupported Media Type'), { statusCode: 415 }));
+  });
 
   const registry = new CallRegistry();
   const ownedNumbers: PurchasedNumber[] = [];
