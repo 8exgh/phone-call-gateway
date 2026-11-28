@@ -718,4 +718,192 @@ describe('RealtimeAgent', () => {
       expect((await call.end()).reason).toContain('voice_id_does_not_exist');
     });
   });
+
+  describe('conducting a call itself', () => {
+    const textReply = (call: Call, id: string, text: string, calls: { name: string; args?: string }[] = []): void => {
+      call.socket.emit({ type: 'response.created', response: { id } });
+      if (text) {
+        call.socket.emit({ type: 'response.output_item.added', response_id: id, item: { id: `msg_${id}`, type: 'message' } });
+        call.socket.emit({ type: 'response.output_text.delta', response_id: id, delta: text });
+        call.socket.emit({ type: 'response.output_text.done', response_id: id });
+      }
+      calls.forEach((c, i) => {
+        const item = { id: `fc_${id}_${i}`, type: 'function_call', call_id: `call_${id}_${i}`, name: c.name, arguments: c.args ?? '{}' };
+        call.socket.emit({ type: 'response.output_item.added', response_id: id, item });
+        call.socket.emit({ type: 'response.output_item.done', response_id: id, item });
+      });
+      call.socket.emit({ type: 'response.done', response: { id, status: 'completed' } });
+    };
+
+    it('answers its own tools at once, without brokering them or saying "one moment"', async () => {
+      const requests: string[] = [];
+      const ran: string[] = [];
+      const call = startCall({
+        tools: [],
+        onToolRequest: (r) => requests.push(r.name),
+        localTools: [{ name: 'recording_status', description: 'How much is recorded', run: (args) => (ran.push(args), '12 seconds so far') }],
+      });
+      const session = (call.socket.sent[0]!.session ?? {}) as { tools: { name: string }[] };
+      expect(session.tools.map((t) => t.name)).toContain('recording_status');
+      call.feed(speech(600));
+      call.feed(silence(160));
+      const creates = call.socket.count('response.create');
+      modelAnswers(call.socket, { calls: [{ name: 'recording_status', args: '{}' }] });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(ran).toEqual(['{}']);
+      expect(requests).toEqual([]);
+      expect(call.socket.sent).toContainEqual({
+        type: 'conversation.item.create',
+        item: { type: 'function_call_output', call_id: 'call_2_0', output: '12 seconds so far' },
+      });
+      // exactly one more request to the model: its next turn, not a hold line
+      expect(call.socket.count('response.create')).toBe(creates + 1);
+      expect((call.socket.last('response.create') as { response?: { conversation?: string } }).response?.conversation).not.toBe('none');
+    });
+
+    it('says a tool\'s waiting line while it runs, and reports a tool that throws to the model', async () => {
+      const tts = new FakeTts();
+      let finish: (value: string) => void = () => undefined;
+      const call = startCall({
+        tts: { stream: tts, key: 'elevenlabs:guide' },
+        localTools: [
+          { name: 'create_voice', description: 'Build', holdLine: 'Give me a few seconds.', run: () => new Promise<string>((resolve) => (finish = resolve)) },
+          { name: 'broken', description: 'Fails', run: () => { throw new Error('no such thing'); } },
+        ],
+      });
+      call.feed(speech(600));
+      call.feed(silence(160));
+      textReply(call, 'r1', '', [{ name: 'create_voice' }]);
+      await jest.advanceTimersByTimeAsync(0);
+      expect(tts.spoken).toContain('Give me a few seconds.');
+      finish('built');
+      await jest.advanceTimersByTimeAsync(0);
+      expect(call.socket.sent).toContainEqual({ type: 'conversation.item.create', item: { type: 'function_call_output', call_id: 'call_r1_0', output: 'built' } });
+      textReply(call, 'r2', '', [{ name: 'broken' }]);
+      await jest.advanceTimersByTimeAsync(0);
+      expect(call.socket.sent).toContainEqual({ type: 'conversation.item.create', item: { type: 'function_call_output', call_id: 'call_r2_0', output: 'Failed: no such thing' } });
+    });
+
+    it('does not ask for another turn when the model spoke alongside a tool that needs no follow-up', async () => {
+      const tts = new FakeTts();
+      const call = startCall({
+        tts: { stream: tts, key: 'elevenlabs:guide' },
+        localTools: [
+          { name: 'record_consent', description: 'Consent', thenReply: 'if-silent', run: () => 'recorded' },
+          { name: 'create_voice', description: 'Build', run: () => 'built' },
+        ],
+      });
+      call.feed(speech(600));
+      call.feed(silence(160));
+      const creates = call.socket.count('response.create');
+      textReply(call, 'r1', 'Great. Tell me about your day.', [{ name: 'record_consent' }]);
+      await jest.advanceTimersByTimeAsync(0);
+      expect(call.socket.count('response.create')).toBe(creates);
+      // ...but a tool whose result must be acted on gets one even when the model spoke
+      call.feed(silence(1200));
+      call.line.ackLastMark();
+      call.feed(speech(600));
+      call.feed(silence(160));
+      expect(call.socket.count('response.create')).toBe(creates + 1);
+      textReply(call, 'r2', 'One moment.', [{ name: 'create_voice' }]);
+      await jest.advanceTimersByTimeAsync(0);
+      // not until "One moment." has reached the caller (asking sooner would withdraw it)
+      expect(call.socket.count('response.create')).toBe(creates + 1);
+      call.feed(silence(900));
+      await jest.advanceTimersByTimeAsync(100);
+      expect(tts.spoken).toContain('One moment.');
+      expect(call.socket.count('response.create')).toBe(creates + 2);
+    });
+
+    it('stops a model that keeps calling its tools instead of talking', async () => {
+      const call = startCall({ localTools: [{ name: 'recording_status', description: 'Status', run: () => 'not yet' }] });
+      call.feed(speech(600));
+      call.feed(silence(160));
+      const creates = call.socket.count('response.create');
+      for (let round = 0; round < 5; round++) {
+        modelAnswers(call.socket, { calls: [{ name: 'recording_status' }] });
+        await jest.advanceTimersByTimeAsync(0);
+      }
+      // four follow-up turns, then one in which the model may only speak
+      expect(call.socket.count('response.create')).toBe(creates + 5);
+      expect((call.socket.last('response.create') as { response?: { tool_choice?: string } }).response?.tool_choice).toBe('none');
+      expect(call.timeline).toContain('tool loop stopped: asking for speech only');
+      modelAnswers(call.socket, { audioMs: 400 });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(call.socket.count('response.create')).toBe(creates + 5);
+    });
+
+    it('keeps its own tool calls in the conversation when the reply around them is withdrawn', async () => {
+      const call = startCall({ localTools: [{ name: 'record_consent', description: 'Consent', run: () => 'recorded' }] });
+      call.feed(speech(600));
+      call.feed(silence(160));
+      modelAnswers(call.socket, { calls: [{ name: 'record_consent' }] });
+      await jest.advanceTimersByTimeAsync(0);
+      // the follow-up turn was requested; the tool call that led to it was not erased
+      const deleted = call.socket.sent.filter((e) => e.type === 'conversation.item.delete').map((e) => e.item_id);
+      expect(deleted).not.toContain('fc_2_0');
+      // nor is it when the caller then talks over the follow-up
+      modelAnswers(call.socket, { audioMs: 800 });
+      call.feed(speech(600));
+      const after = call.socket.sent.filter((e) => e.type === 'conversation.item.delete').map((e) => e.item_id);
+      expect(after).not.toContain('fc_2_0');
+    });
+
+    it('speaks in a new voice from the next thing it says, and closes both voices when the call ends', async () => {
+      const guide = new FakeTts();
+      const clone = new FakeTts();
+      const call = startCall({ tts: { stream: guide, key: 'elevenlabs:guide' } });
+      call.feed(speech(600));
+      call.feed(silence(160));
+      textReply(call, 'r1', 'In the guide voice.');
+      call.feed(silence(900));
+      call.line.ackLastMark();
+      call.agent.setTts({ stream: clone, key: 'elevenlabs:clone' });
+      call.feed(speech(600));
+      call.feed(silence(160));
+      textReply(call, 'r2', 'In your voice.');
+      expect(guide.spoken).toEqual(['Hello, test line.', 'In the guide voice.']);
+      expect(clone.spoken).toEqual(['In your voice.']);
+      await call.end();
+      expect(guide.closed).toBe(true);
+      expect(clone.closed).toBe(true);
+    });
+
+    it('refuses a voice switch on a call that speaks with the model\'s own voice', () => {
+      const call = startCall();
+      expect(() => call.agent.setTts({ stream: new FakeTts(), key: 'elevenlabs:clone' })).toThrow('own voice');
+    });
+
+    it('hands over the caller\'s audio, marked unclear while its own speech is on the line', () => {
+      const heard: { loud: boolean; clear: boolean }[] = [];
+      const call = startCall({ onCallerAudio: (_frame, info) => heard.push(info) });
+      heard.length = 0;
+      call.feed(speech(600));
+      expect(heard.filter((h) => h.loud && h.clear).length).toBeGreaterThan(20);
+      call.feed(silence(160));
+      modelAnswers(call.socket, { audioMs: 2000 });
+      call.feed(silence(900)); // the reply starts playing after the caller's beat of silence
+      heard.length = 0;
+      call.feed(silence(200));
+      expect(heard.length).toBe(10);
+      expect(heard.every((h) => !h.clear)).toBe(true);
+    });
+
+    it('passes the model a note from the phone system without saying anything', () => {
+      const call = startCall();
+      const creates = call.socket.count('response.create');
+      call.agent.tell('The recording is complete.');
+      expect(call.socket.sent).toContainEqual({
+        type: 'conversation.item.create',
+        item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '[The recording is complete.]' }] },
+      });
+      expect(call.socket.count('response.create')).toBe(creates);
+    });
+
+    it('appends extra rules after the standard instructions', () => {
+      const call = startCall({ extraInstructions: 'You are their AI assistant, not them.' });
+      const session = (call.socket.sent[0]!.session ?? {}) as { instructions: string };
+      expect(session.instructions.trimEnd().endsWith('You are their AI assistant, not them.')).toBe(true);
+    });
+  });
 });

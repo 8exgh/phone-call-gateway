@@ -160,6 +160,35 @@ Caller [volume: whisper, pace: normal]: okay... fine. that sounds reasonable.
   curl "$GW/voices/cedar/preview" -o cedar.wav        # listen
   curl -X POST $GW/voice-config -H 'content-type: application/json' -d '{"voice":"cedar"}'
   ```
+- **Your own voice**: with ElevenLabs on (realtime engine), a client's owner can have their
+  own voice cloned and use it as `"voice": "mine"`. There are two ways to collect the speech,
+  and in both the owner says, in their own voice, that they agree:
+  - `POST /voice-clone {"method":"call"}` phones the owner. A guide asks for consent, gets
+    them talking for about a minute, builds the voice while they wait (about five seconds),
+    then speaks to them **in the clone** and asks: keep it, try again, or discard it. The
+    call goes only to the client's `ownerNumber`, which only the operator can set
+    (`PUT /clients/:id/owner-number`, admin key): a client cannot name the number, so an
+    assistant cannot be talked into recording somebody else.
+  - `POST /voice-clone {"method":"recording"}` returns a sentence with three check words
+    chosen for that request. The owner's recording (60 to 90 seconds, sent as the body of
+    `POST /voice-clone/recording`) must begin with it: the gateway transcribes the recording
+    and refuses it otherwise, so a clip lifted from elsewhere cannot be used. The result is
+    `pending` until `POST /voice-clone/confirm`; `GET /voice-clone/preview` is an MP3 of it.
+
+  A kept voice becomes the client's default (`mine`); `POST /voice-config` switches to any
+  other voice and back, `DELETE /voice-clone` deletes it at the speech provider and on disk,
+  and `GET /voice-clone` reports what is possible and how the last attempt ended. Rules the
+  gateway enforces itself:
+  - A cloned voice is private to its client. It is never listed to, previewed for or
+    usable by another client, and it is deleted when its client is removed or the operator
+    changes that client's owner number.
+  - Every call spoken in a cloned voice opens by saying an AI assistant is speaking: the
+    gateway adds "I'm an AI assistant." to the opening line unless the line already says
+    so, and the model is told never to claim to be the person.
+  - The speech (a WAV from the call, or the recording as sent) is kept under
+    `DATA_DIR/voice-clones/<client>/` until the voice is deleted.
+  - Cloned voices share the speech account's custom-voice places (`GET /voice-clones`,
+    admin, shows how many are used); when none is free the request is refused with the reason.
 - Twilio reaches `/twilio/media/:callId` via bidirectional Media Streams
   (`<Connect><Stream>`); the orchestrator connects to `/control/:callId`.
 - **Media clock**: all prosody timestamps are Twilio frame count × 20ms — never wall
@@ -238,6 +267,16 @@ gateway and caller, visible as the gap between what the gateway logged and what 
 heard) is counted in a "left out" row rather than mixed into the timings. Pass
 `--voice elevenlabs:<voice_id>` to `rig/run.ts`, or set `REALTIME_VOICE` for `rig/sim.ts`,
 to grade a particular voice.
+
+`rig/clone.ts` tests voice cloning end to end against the real services. `call` has the
+gateway phone a robot "owner" (a stand-in TTS voice on the second test number) who agrees,
+talks and says "keep it"; `recording` sends a voice recording instead. Both then score how
+close the clone is to the owner with a speaker-verification model
+(`docker build -t rig-speaker-sim rig/bench/speaker-sim`, once) and delete the clone again.
+The gateway needs client accounts for this: `RIG_ADMIN_KEY=<key> VOICE_ENGINE=realtime
+rig/session.sh gateway`, with the same `RIG_ADMIN_KEY` exported for `rig/clone.ts`.
+`rig/bench/clone.ts` compares clones made from phone-quality and full-quality audio
+without a call, and `rig/bench/turngaps.ts` reads the reply gaps out of a call recording.
 
 ## Control WebSocket protocol
 

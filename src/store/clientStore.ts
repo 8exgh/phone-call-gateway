@@ -21,6 +21,20 @@ export interface ClientLimits {
   maxCallHoursPerMonth: number;
 }
 
+/** A voice cloned from the owner's own speech. */
+export interface VoiceCloneRecord {
+  /** Catalog-style id: "<provider>:<voice id>". */
+  voiceId: string;
+  /** pending: made, but the owner has not yet said to keep it. active: usable as a voice ("mine"). */
+  status: 'pending' | 'active';
+  /** How the speech was collected. */
+  method: 'call' | 'recording';
+  createdAt: string;
+  speechSeconds: number;
+  /** The owner's agreement: when, in what words, and on which call (if on one). */
+  consent: { at: string; words: string; orchestrationId?: string };
+}
+
 export interface ClientRecord {
   id: string;
   name: string;
@@ -29,8 +43,14 @@ export interface ClientRecord {
   phoneNumber?: string;
   numberSid?: string;
   inbound?: InboundPolicy | null;
-  /** Default voice for this client's calls (an id from GET /voices). */
+  /** Default voice for this client's calls (an id from GET /voices, or "mine" for the owner's clone). */
   voice?: string;
+  /**
+   * The phone number of the person this client works for. Set by the operator
+   * only: it is the one number a voice-cloning call may dial.
+   */
+  ownerNumber?: string;
+  voiceClone?: VoiceCloneRecord;
   /** Webhook the gateway pings when this client's calls need attention. */
   notifyUrl?: string;
   /** Extra headers for notify pings (e.g. the receiver's auth token). */
@@ -87,7 +107,13 @@ export class ClientStore {
         for (const [key, value] of Object.entries(patch)) {
           if (
             value === null &&
-            (key === 'phoneNumber' || key === 'numberSid' || key === 'notifyUrl' || key === 'notifyHeaders' || key === 'voice')
+            (key === 'phoneNumber' ||
+              key === 'numberSid' ||
+              key === 'notifyUrl' ||
+              key === 'notifyHeaders' ||
+              key === 'voice' ||
+              key === 'ownerNumber' ||
+              key === 'voiceClone')
           ) {
             delete (record as unknown as Record<string, unknown>)[key];
           } else {

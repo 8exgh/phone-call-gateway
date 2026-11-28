@@ -153,6 +153,31 @@ export interface RealtimeAgentOptions {
   onCallerLine?: (line: string) => void;
   onError?: (message: string) => void;
   tuning?: Partial<TurnTuning>;
+  /**
+   * Tools this process answers itself, at once (no brokering to the client and
+   * no "one moment" unless the tool asks for one).
+   */
+  localTools?: LocalTool[];
+  /**
+   * Every inbound frame, for recording the caller. `clear` is false while the
+   * agent's own speech is on the line (it may be mixed into the frame).
+   */
+  onCallerAudio?: (mulaw: Uint8Array, info: { loud: boolean; clear: boolean }) => void;
+  /** Rules added after the standard ones (they take precedence over the goal). */
+  extraInstructions?: string;
+}
+
+export interface LocalTool extends ToolDef {
+  /** Said while the tool runs, when the model called it without speaking. */
+  holdLine?: string;
+  /**
+   * Whether the model gets another turn once the tool has answered. always
+   * (default): yes, its result is something to act on or say. if-silent: only
+   * when the model said nothing alongside the call; if it spoke, that was its turn.
+   */
+  thenReply?: 'always' | 'if-silent';
+  /** Returns what the model is told. Anything thrown is reported to it as a failure. */
+  run(args: string): string | Promise<string>;
 }
 
 const HOLD_LINE = 'One moment while I check that for you.';
@@ -162,6 +187,8 @@ const CALLBACK_LINE =
 const REASSURE_AFTER_MS = 8000;
 const DEFAULT_TOOL_TIMEOUT_MS = 30_000;
 const MAX_TOOL_ROUNDS = 4;
+/** Turns in a row the model may spend on its own tools before the caller speaks again. */
+const MAX_LOCAL_TOOL_ROUNDS = 4;
 const STALL_RETRY_MS = 2500;
 /** After this many prompts in a row with no answer, say goodbye and hang up. */
 const MAX_UNANSWERED_PROMPTS = 2;
@@ -239,7 +266,7 @@ When the conversation is over (the caller says goodbye, or the objective is done
 
 Your reply is text that a speech engine reads aloud exactly as written, so write it the way it is said: numbers, prices, times and dates in words ("one hundred eighty-nine dollars", "nine a.m.", "two fourteen Riverside Drive"), phone numbers as single digits in words with commas between groups ("five eight seven, five five five, ..."), no symbols or abbreviations. This is only about how you write; never mention it to the caller.`
       : ''
-  }`;
+  }${opts.extraInstructions ? `\n\n${opts.extraInstructions}` : ''}`;
 }
 
 interface FunctionCall {
@@ -407,8 +434,10 @@ export class RealtimeAgent implements MediaTap {
   // tools
   private toolHoldActive = false;
   private toolRounds = 0;
+  private localToolRounds = 0;
   private readonly pendingToolWaits = new Map<string, (result: string) => void>();
   private abortToolWait: (() => void) | null = null;
+  private readonly retiredTts: TtsStream[] = [];
 
   constructor(private readonly opts: RealtimeAgentOptions) {
     this.tuning = { ...DEFAULT_TUNING, ...(opts.tuning ?? {}) };
@@ -436,6 +465,33 @@ export class RealtimeAgent implements MediaTap {
     });
   }
 
+  /**
+   * Speak with a different outside voice from the next thing said. Only for a
+   * call that already speaks through one (the model is writing text).
+   */
+  setTts(tts: { stream: TtsStream; key: string }): void {
+    if (!this.opts.tts) throw new Error('this call speaks with the model\'s own voice');
+    if (this.finished) {
+      tts.stream.close();
+      return;
+    }
+    // What is being said now finishes in the old voice.
+    this.retiredTts.push(this.opts.tts.stream);
+    this.opts.tts = tts;
+    this.note(`voice -> ${tts.key}`);
+  }
+
+  /**
+   * Tell the model something from the phone system (it is written in square
+   * brackets, which the model knows never to read aloud). It is seen at the
+   * model's next turn; nothing is said because of it.
+   */
+  tell(text: string): void {
+    if (this.finished || !this.ready) return;
+    this.note(`told: ${text.slice(0, 100)}`);
+    this.addNote(`[${text.replace(/^\[|\]$/g, '')}]`);
+  }
+
   /** Feed a tool result back in while the call is live. False if nothing was waiting. */
   provideToolResult(requestId: string, result: string): boolean {
     const resolve = this.pendingToolWaits.get(requestId);
@@ -461,7 +517,7 @@ export class RealtimeAgent implements MediaTap {
   }
 
   private configure(): void {
-    const tools = (this.opts.tools ?? []).map((t) => ({
+    const tools = [...(this.opts.localTools ?? []), ...(this.opts.tools ?? [])].map((t) => ({
       type: 'function',
       name: t.name,
       description: t.description,
@@ -542,6 +598,7 @@ export class RealtimeAgent implements MediaTap {
     this.abortToolWait?.();
     this.socket.close();
     this.opts.tts?.stream.close();
+    for (const stream of this.retiredTts) stream.close();
     // Adjacent caller fragments (a thought spoken across pauses) read as one turn.
     const turns: ConversationTurn[] = [];
     for (const t of this.turns) {
@@ -626,6 +683,7 @@ export class RealtimeAgent implements MediaTap {
 
     const { loud, started } = this.vad.push(heard, echo);
     if (loud) this.lastLoudAt = Date.now();
+    this.opts.onCallerAudio?.(mulaw, { loud, clear: !echo && !(this.playing && !this.playing.paused) });
     // (Fed while paused too: the pause is exactly when their words matter.)
     if (this.playing) this.opts.wordSpotter?.feed(frame);
 
@@ -941,6 +999,7 @@ export class RealtimeAgent implements MediaTap {
 
     this.commitTurn();
     this.toolRounds = 0;
+    this.localToolRounds = 0;
     this.unansweredPrompts = 0;
     if (this.toolHoldActive) {
       // Their words are in the conversation; the answer comes with the tool result.
@@ -1246,9 +1305,15 @@ export class RealtimeAgent implements MediaTap {
       }
       case 'response.output_item.done': {
         const reply = this.replyFor(event);
-        const item = event.item as { type?: string; call_id?: string; name?: string; arguments?: string } | undefined;
+        const item = event.item as { id?: string; type?: string; call_id?: string; name?: string; arguments?: string } | undefined;
         if (reply && item?.type === 'function_call' && item.call_id && item.name) {
           reply.calls.push({ callId: item.call_id, name: item.name, args: item.arguments || '{}' });
+          // A real tool call has effects and gets a result: it stays in the
+          // conversation even if the reply around it is withdrawn. Erased, its
+          // result would answer nothing and the model would make the call again.
+          if (item.id && !CONTROL_TOOLS.some((t) => t.name === item.name)) {
+            reply.itemIds = reply.itemIds.filter((id) => id !== item.id);
+          }
         }
         return;
       }
@@ -1497,7 +1562,13 @@ export class RealtimeAgent implements MediaTap {
     // With an outside voice the words arrive before their audio does.
     const spoke = reply.frames.length > 0 || (this.opts.tts !== undefined && reply.text.trim().length > 0);
     const toolCalls: FunctionCall[] = [];
+    const localCalls: { call: FunctionCall; tool: LocalTool }[] = [];
     for (const call of reply.calls) {
+      const local = this.opts.localTools?.find((t) => t.name === call.name);
+      if (local) {
+        localCalls.push({ call, tool: local });
+        continue;
+      }
       if (call.name === 'keep_listening') {
         this.answerCall(call.callId, 'listening');
         if (!spoke) this.hold();
@@ -1517,6 +1588,30 @@ export class RealtimeAgent implements MediaTap {
       } else {
         toolCalls.push(call);
       }
+    }
+    if (localCalls.length > 0) {
+      // A reply that was only tool calls has nothing to play: it is not waiting for anything.
+      if (!spoke && this.waiting === reply) this.waiting = null;
+      void this.runLocalTools(localCalls, spoke)
+        .then(() => this.untilReleased(reply, spoke))
+        .then(() => {
+          if (this.finished) return;
+          if (toolCalls.length > 0) {
+            void this.runTools(toolCalls, true);
+            return;
+          }
+          const wanted = !spoke || localCalls.some((c) => (c.tool.thenReply ?? 'always') === 'always');
+          if (!wanted || reply.hangupAfter) return;
+          this.pendingCallerInput = false;
+          if (++this.localToolRounds > MAX_LOCAL_TOOL_ROUNDS) {
+            // A model that keeps calling tools instead of talking must now say something.
+            this.note('tool loop stopped: asking for speech only');
+            this.createResponse(this.newReply('turn'), { tool_choice: 'none' });
+            return;
+          }
+          this.requestTurnReply();
+        });
+      return;
     }
     if (toolCalls.length > 0) {
       void this.runTools(toolCalls, spoke);
@@ -1709,6 +1804,38 @@ export class RealtimeAgent implements MediaTap {
   }
 
   // ---------- tools ----------
+
+  /**
+   * What the model said alongside a tool call must reach the caller before its
+   * next turn is requested (asking sooner would withdraw the unsaid words).
+   */
+  private async untilReleased(reply: Reply, spoke: boolean): Promise<void> {
+    if (!spoke) return;
+    for (let waited = 0; waited < 6000 && !this.finished && !reply.released && !reply.cancelled; waited += 50) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+
+  /** Tools answered here and now; the model then carries on with their results. */
+  private async runLocalTools(calls: { call: FunctionCall; tool: LocalTool }[], spoke: boolean): Promise<void> {
+    this.toolHoldActive = true;
+    this.closeTurn();
+    this.disarmSilenceTimer();
+    const holdLine = calls.find((c) => c.tool.holdLine)?.tool.holdLine;
+    if (!spoke && holdLine) this.speak(holdLine);
+    for (const { call, tool } of calls) {
+      let result: string;
+      this.note(`tool ${call.name} called`);
+      try {
+        result = await tool.run(call.args);
+      } catch (error) {
+        result = `Failed: ${(error as Error).message}`;
+      }
+      this.note(`tool ${call.name} -> ${result.slice(0, 120)}`);
+      if (!this.finished) this.answerCall(call.callId, result);
+    }
+    this.toolHoldActive = false;
+  }
 
   private async runTools(calls: FunctionCall[], spoke: boolean): Promise<void> {
     if (++this.toolRounds > MAX_TOOL_ROUNDS) {

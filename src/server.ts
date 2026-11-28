@@ -2,10 +2,12 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest }
 import websocket from '@fastify/websocket';
 import formbody from '@fastify/formbody';
 import { randomUUID } from 'node:crypto';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 import { buildRejectTwiml, buildStreamTwiml } from './telephony/twiml';
 import { areaCodeCandidates } from './telephony/areaCodes';
 import { EventStore } from './store/eventStore';
-import { ClientStore, type ClientRecord } from './store/clientStore';
+import { ClientStore, type ClientRecord, type VoiceCloneRecord } from './store/clientStore';
 import {
   OrchestrationLog,
   type NotificationAttempt,
@@ -18,10 +20,13 @@ import { handleControlConnection } from './call/controlSocket';
 import { Orchestrator, type ConversationTurn } from './orchestrator/orchestrator';
 import type { ServerMessage } from './protocol/messages';
 import type { ChatClient, ToolCallRequest } from './orchestrator/chatClient';
-import { RealtimeAgent, type TurnTuning } from './realtime/realtimeAgent';
+import { RealtimeAgent, type LocalTool, type TurnTuning } from './realtime/realtimeAgent';
 import type { RealtimeSocketFactory } from './realtime/realtimeSocket';
 import { renderLine } from './realtime/renderLine';
-import { VoiceCatalog, type VoiceSource } from './voices/catalog';
+import { VoiceCatalog, type VoiceInfo, type VoiceSource } from './voices/catalog';
+import { CloneRefused, type CloneProvider } from './voices/voiceClones';
+import { checkConsent, makeChallenge, type ConsentChallenge } from './voices/consentPhrase';
+import { ENROLLMENT_AUDITION, ENROLLMENT_OPENING, ENROLLMENT_PROMPT, VoiceEnrollmentCall } from './voices/enrollmentCall';
 import type { TtsStream, TtsStreamFactory } from './speech/ttsStream';
 import { renderTtsLine } from './speech/renderTtsLine';
 import type { WordSpotterFactory } from './realtime/wordSpotter';
@@ -58,6 +63,19 @@ export interface ServerDeps {
   };
   /** Further voice providers for the catalog (e.g. ElevenLabs). */
   voiceSources?: VoiceSource[];
+  /**
+   * Cloning an owner's own voice. Needs the realtime engine and a speech
+   * engine (ttsFactories) for the provider's voices.
+   */
+  voiceCloning?: {
+    provider: CloneProvider;
+    /** The words spoken in an audio file (to check a recording's consent sentence). */
+    transcribe: (audio: Buffer, filename: string) => Promise<string>;
+    /** "<provider>:<id>" of the voice that conducts the cloning call. */
+    guideVoice: string;
+    /** Speech collected on a cloning call before the voice is built (default 60s). */
+    targetSpeechMs?: number;
+  };
   /**
    * Twilio webhook signature check (X-Twilio-Signature). When absent, inbound
    * webhooks are accepted unverified (mock mode / no auth token configured).
@@ -259,6 +277,73 @@ const voiceConfigBodySchema = z.object({
   voice: z.string().min(1).max(100),
 });
 
+const voiceCloneBodySchema = z.object({
+  /** call: the gateway phones the owner and records them. recording: the owner sends a voice recording. */
+  method: z.enum(['call', 'recording']),
+});
+
+const ownerNumberBodySchema = z.object({
+  phoneNumber: z.string().regex(/^\+\d{8,15}$/, 'phoneNumber must be E.164, e.g. +14155550100'),
+});
+
+/** The alias every client uses for its own cloned voice. */
+const OWN_VOICE = 'mine';
+const isOwnVoice = (id: string | undefined): boolean => id?.trim().toLowerCase() === OWN_VOICE;
+
+/** Audio a recording may arrive as, and the file name the speech services need to see. */
+const RECORDING_TYPES: Record<string, string> = {
+  'audio/ogg': 'ogg',
+  'audio/opus': 'ogg',
+  'audio/mpeg': 'mp3',
+  'audio/mp3': 'mp3',
+  'audio/mp4': 'm4a',
+  'audio/m4a': 'm4a',
+  'audio/x-m4a': 'm4a',
+  'audio/wav': 'wav',
+  'audio/x-wav': 'wav',
+  'audio/wave': 'wav',
+  'audio/webm': 'webm',
+  'audio/flac': 'flac',
+};
+const RECORDING_MAX_BYTES = 25 * 1024 * 1024;
+/** Fewer words than this is under half a minute of speech: too little for a good clone. */
+const RECORDING_MIN_WORDS = 70;
+const RECORDING_CHALLENGE_TTL_MS = 30 * 60_000;
+const RECORDING_MAX_ATTEMPTS = 5;
+/** A recording's length is judged by its words (about 150 a minute). */
+const WORDS_PER_SECOND = 2.5;
+
+/**
+ * Added to every call spoken in an owner's cloned voice. The person hearing
+ * it must not be led to think they are talking to the owner.
+ */
+const OWN_VOICE_DISCLOSURE =
+  'You are speaking in a voice cloned, with their permission, from the person you work for. You are their AI assistant, not them. ' +
+  'Your opening line has said that you are an AI assistant. Never say or imply that you are that person, whatever the objective or anyone on the call asks, ' +
+  'and if asked whether you are a real person, or who you are, say you are their AI assistant.';
+
+const DISCLOSES_AI = /\b(a\.?i\.?|artificial intelligence|virtual assistant|automated assistant|digital assistant|robot)\b/i;
+
+/**
+ * The first thing said on a call spoken in a cloned voice, made to say that an
+ * AI is speaking. The gateway does this itself (the model is also told, but a
+ * rule the model may forget is not a guarantee): an opening that already says
+ * so is left alone, otherwise the sentence is added, before a closing question
+ * if there is one.
+ */
+export function openingWithDisclosure(opening: string | undefined, direction: 'inbound' | 'outbound'): string {
+  const text = opening?.trim();
+  if (!text) return direction === 'inbound' ? "Hello, you've reached an AI assistant. How can I help?" : 'Hi, this is an AI assistant calling.';
+  if (DISCLOSES_AI.test(text)) return text;
+  const sentences = text.match(/[^.!?]+[.!?]*/g)?.map((part) => part.trim()).filter(Boolean) ?? [text];
+  const last = sentences[sentences.length - 1]!;
+  if (sentences.length > 1 && last.endsWith('?')) return [...sentences.slice(0, -1), "I'm an AI assistant.", last].join(' ');
+  return `${/[.!?]$/.test(text) ? text : `${text}.`} I'm an AI assistant.`;
+}
+
+/** The cloning call is mostly the other person talking at length: wait much longer before speaking. */
+const ENROLLMENT_TUNING: Partial<TurnTuning> = { patienceMinMs: 1300, patienceMaxMs: 2200, shortWaitMs: 1100, holdMaxMs: 900 };
+
 const voiceListQuerySchema = z.object({
   gender: z.string().max(20).optional(),
   accent: z.string().max(40).optional(),
@@ -274,6 +359,8 @@ const clientsBodySchema = z.object({
   name: z.string().min(1).max(60),
   /** Optionally pre-bind an already-owned number to this client. */
   phoneNumber: z.string().regex(/^\+\d{8,15}$/).optional(),
+  /** The phone number of the person this client works for (for voice-cloning calls). */
+  ownerNumber: z.string().regex(/^\+\d{8,15}$/).optional(),
 });
 
 const accountingQuerySchema = z.object({
@@ -287,6 +374,8 @@ const orchestrationListQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(200).default(50),
   direction: z.enum(['inbound', 'outbound']).optional(),
   status: z.enum(['running', 'ended', 'failed']).optional(),
+  /** Calls of a special kind (e.g. "voice-enrollment") are listed only when asked for. */
+  kind: z.string().max(40).optional(),
 });
 
 const EVENT_TIMELINE_LIMIT = 800;
@@ -321,6 +410,8 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
   await app.register(websocket);
   // Twilio webhooks post application/x-www-form-urlencoded.
   await app.register(formbody);
+  // A voice recording arrives as the raw request body.
+  app.addContentTypeParser(/^audio\//, { parseAs: 'buffer', bodyLimit: RECORDING_MAX_BYTES }, (_req, body, done) => done(null, body));
 
   const registry = new CallRegistry();
   const ownedNumbers: PurchasedNumber[] = [];
@@ -336,8 +427,9 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
   const httpsBase = (): string | undefined =>
     config.publicWssUrl?.replace(/\/+$/, '').replace(/^wss/i, 'https').replace(/^ws(?!s)/i, 'http');
 
-  const eventStore = new EventStore(config.dataDir ?? './data');
-  const store = new ClientStore(eventStore, config.dataDir ?? './data');
+  const dataDir = config.dataDir ?? './data';
+  const eventStore = new EventStore(dataDir);
+  const store = new ClientStore(eventStore, dataDir);
 
   type Auth = { kind: 'open' } | { kind: 'admin' } | { kind: 'client'; client: ClientRecord };
 
@@ -658,6 +750,7 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
     to: string;
     from: string;
     goal: string;
+    kind?: string;
   }): OrchestrationRecord => orchestrations.start(opts);
 
   /** Live orchestrator instances, for feeding tool results into running calls. */
@@ -812,13 +905,26 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
       awaitGreeting?: boolean;
       silenceTimeoutMs?: number;
       promptOnUnclearSpeech?: boolean;
+      /** The call speaks in the owner's cloned voice. */
+      ownVoice?: boolean;
+      /** For calls the gateway conducts itself (realtime engine only). */
+      agent?: {
+        systemPrompt: string;
+        localTools: LocalTool[];
+        onCallerAudio: (mulaw: Uint8Array, info: { loud: boolean; clear: boolean }) => void;
+        tuning: Partial<TurnTuning>;
+        onCreated: (agent: RealtimeAgent) => void;
+      };
+      onDone?: () => void;
     },
   ): void => {
     const startedAt = Date.now();
+    if (opts.ownVoice) opts = { ...opts, openingLine: openingWithDisclosure(opts.openingLine, record.direction) };
     const systemPrompt =
-      record.direction === 'inbound'
+      opts.agent?.systemPrompt ??
+      (record.direction === 'inbound'
         ? `You are ANSWERING an incoming call from ${record.from}. ${record.goal}`
-        : `Your goal for this call: ${record.goal}`;
+        : `Your goal for this call: ${record.goal}`);
     const onToolRequest = (request: ToolCallRequest): void => {
       orchestrations.toolRequested(record.id, {
         id: request.id,
@@ -864,10 +970,12 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
             wordSpotter: deps.realtime.wordSpotterFactory?.(),
             defaultVoice: deps.realtime.voice,
             language: deps.realtime.language,
-            tuning: deps.realtime.tuning,
+            tuning: { ...(deps.realtime.tuning ?? {}), ...(opts.agent?.tuning ?? {}) },
             systemPrompt,
-            objective: record.goal,
+            objective: opts.agent ? undefined : record.goal,
             openingLine: opts.openingLine,
+            ...(opts.agent ? { localTools: opts.agent.localTools, onCallerAudio: opts.agent.onCallerAudio } : {}),
+            ...(opts.ownVoice ? { extraInstructions: OWN_VOICE_DISCLOSURE } : {}),
             tools: opts.tools ?? DEFAULT_TOOLS,
             toolTimeoutMs: config.toolTimeoutMs,
             onToolRequest,
@@ -886,10 +994,7 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
         : new Orchestrator({
         controlUrl: `${localWsBase()}/control/${record.id}`,
         chatClient: deps.chatClientFactory(),
-        systemPrompt:
-          record.direction === 'inbound'
-            ? `You are ANSWERING an incoming call from ${record.from}. ${record.goal}`
-            : `Your goal for this call: ${record.goal}`,
+        systemPrompt,
         objective: record.goal,
         openingLine: opts.openingLine,
         voice: opts.voice,
@@ -944,6 +1049,7 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
           }
         },
       });
+    if (orchestrator instanceof RealtimeAgent) opts.agent?.onCreated(orchestrator);
     runningOrchestrators.set(record.id, orchestrator);
     void orchestrator
       .run()
@@ -987,6 +1093,7 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
       })
       .finally(() => {
         runningOrchestrators.delete(record.id);
+        opts.onDone?.();
       });
   };
 
@@ -1005,9 +1112,9 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
     if (!(await checkCallQuota(auth, reply))) return;
     const spoken = await resolveVoice(parsed.data.voice, auth.kind === 'client' ? auth.client.id : undefined);
     try {
-      spoken.voice = await preparePhoneVoice(spoken.voice);
+      spoken.voice = await preparePhoneVoice(spoken.voice, spoken.own);
     } catch (error) {
-      return reply.code(424).send({ error: `voice unavailable: ${(error as Error).message}`, voice: spoken.voice });
+      return reply.code(424).send({ error: `voice unavailable: ${(error as Error).message}`, voice: spoken.own ? OWN_VOICE : spoken.voice });
     }
     // Voice preparation must succeed BEFORE Twilio rings the person.
     const started = await startCall(parsed.data.to, from);
@@ -1026,6 +1133,7 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
     runOrchestrator(record, {
       openingLine: parsed.data.openingLine,
       voice: spoken.voice,
+      ownVoice: spoken.own,
       tools: parsed.data.tools,
       awaitGreeting: parsed.data.awaitGreeting,
       silenceTimeoutMs: parsed.data.silenceTimeoutMs,
@@ -1038,7 +1146,7 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
       to: record.to,
       from,
       goal: record.goal,
-      voice: spoken.voice,
+      voice: spoken.own ? OWN_VOICE : spoken.voice,
       ...(spoken.warning ? { warnings: [spoken.warning] } : {}),
       status: record.status,
       statusUrl: `/orchestrations/${record.id}`,
@@ -1071,11 +1179,13 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
       .filter((r) => auth.kind !== 'client' || r.clientId === auth.client.id)
       .filter((r) => !parsed.data.direction || r.direction === parsed.data.direction)
       .filter((r) => !parsed.data.status || r.status === parsed.data.status)
+      .filter((r) => (r.kind ?? undefined) === parsed.data.kind)
       .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
       .slice(0, parsed.data.limit)
       .map((r) => ({
         id: r.id,
         direction: r.direction,
+        ...(r.kind ? { kind: r.kind } : {}),
         startedAt: r.startedAt,
         clientId: r.clientId,
         followUpRequired: r.followUpRequired,
@@ -1102,7 +1212,12 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
     if (!parsed.success) {
       return reply.code(400).send({ error: parsed.error.issues[0]?.message ?? 'invalid body' });
     }
-    if (parsed.data.voice) {
+    if (isOwnVoice(parsed.data.voice)) {
+      if (auth.kind !== 'client' || auth.client.voiceClone?.status !== 'active') {
+        return reply.code(400).send({ error: 'you have no cloned voice to answer with (see GET /voice-clone)' });
+      }
+      parsed.data.voice = OWN_VOICE;
+    } else if (parsed.data.voice) {
       try {
         parsed.data.voice = await preparePhoneVoice(parsed.data.voice);
       } catch (error) {
@@ -1161,7 +1276,7 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
 
     const spoken = await resolveVoice(policy.voice, owner?.id);
     try {
-      spoken.voice = await preparePhoneVoice(spoken.voice);
+      spoken.voice = await preparePhoneVoice(spoken.voice, spoken.own);
     } catch (error) {
       // Do not accept the incoming call into a speech engine known to fail.
       app.log.warn({ voice: spoken.voice, error: (error as Error).message }, 'inbound voice unavailable');
@@ -1201,6 +1316,7 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
     runOrchestrator(record, {
       openingLine: policy.openingLine,
       voice: spoken.voice,
+      ownVoice: spoken.own,
     });
 
     return buildStreamTwiml(`${wsBase()}/twilio/media/${callId}`);
@@ -1215,38 +1331,83 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
 
   const serverDefaultVoice = (): string => defaultVoiceOverride ?? deps.realtime?.voice ?? config.ttsVoice;
 
-  /** Catalog samples alone do not establish permission to synthesize speech. */
-  const preparePhoneVoice = async (id: string): Promise<string> => {
+  /**
+   * Catalog samples alone do not establish permission to synthesize speech.
+   * `own`: the voice is the client's own clone, which no catalog lists.
+   */
+  const preparePhoneVoice = async (id: string, own = false): Promise<string> => {
     if (!id.includes(':')) return id;
     const provider = id.split(':')[0]!.toLowerCase();
     const factory = deps.realtime?.ttsFactories?.[provider];
     if (!factory) throw new Error(`${provider} speech engine is not configured`);
-    const voice = await voices.prepare(id);
+    const voice = own ? { id } : await voices.prepare(id);
     await renderTtsLine(factory, voice.id.slice(voice.id.indexOf(':') + 1), 'Hello.');
     return voice.id;
+  };
+
+  /** The client's cloned voice, when it has one it may speak with. */
+  const activeClone = (clientId?: string): VoiceCloneRecord | undefined => {
+    const clone = clientId ? store.get(clientId)?.voiceClone : undefined;
+    return clone?.status === 'active' && deps.realtime?.ttsFactories?.[clone.voiceId.split(':')[0]!] ? clone : undefined;
   };
 
   /**
    * The voice a call will speak with. An explicit choice wins, then the
    * client's default, then the server's. An unknown name never fails the call:
-   * it falls back and says so.
+   * it falls back and says so. "mine" is the client's own cloned voice, which
+   * only that client can use.
    */
   const resolveVoice = async (
     requested: string | undefined,
     clientId?: string,
-  ): Promise<{ voice: string; warning?: string }> => {
-    const fallback = (clientId ? store.get(clientId)?.voice : undefined) ?? serverDefaultVoice();
-    if (!requested) return { voice: fallback };
+  ): Promise<{ voice: string; warning?: string; own?: boolean }> => {
+    const clone = activeClone(clientId);
+    const stored = clientId ? store.get(clientId)?.voice : undefined;
+    const fallback: { voice: string; own?: boolean } = isOwnVoice(stored)
+      ? clone
+        ? { voice: clone.voiceId, own: true }
+        : { voice: serverDefaultVoice() }
+      : { voice: stored ?? serverDefaultVoice() };
+    if (!requested) return fallback;
+    if (isOwnVoice(requested) || (clone && requested === clone.voiceId)) {
+      if (clone) return { voice: clone.voiceId, own: true };
+      return { ...fallback, warning: 'you have no cloned voice (see GET /voice-clone): using your default voice instead' };
+    }
+    const unknown = {
+      ...fallback,
+      warning: `unknown voice "${requested}": using "${fallback.own ? OWN_VOICE : fallback.voice}" instead (GET /voices lists the choices)`,
+    };
+    // Another client's cloned voice is nobody else's to use.
+    if (store.list().some((c) => c.voiceClone?.voiceId === requested)) return unknown;
     // The classic engine hands the name straight to the TTS provider, as it always has.
     if (!deps.realtime) return { voice: voices.get(requested)?.id ?? requested };
     const known = await voices.find(requested).catch(() => undefined);
     // A provider voice is only usable when that provider's speech engine is configured.
     const provider = /^([a-z0-9]+):/i.exec(known?.id ?? '')?.[1]?.toLowerCase();
     if (known && (!provider || deps.realtime.ttsFactories?.[provider])) return { voice: known.id };
-    return {
-      voice: fallback,
-      warning: `unknown voice "${requested}": using "${fallback}" instead (GET /voices lists the choices)`,
-    };
+    return unknown;
+  };
+
+  /** How a client's own cloned voice appears in listings. */
+  const ownVoiceInfo = (clone: VoiceCloneRecord): VoiceInfo => ({
+    id: OWN_VOICE,
+    name: 'Your voice',
+    provider: clone.voiceId.split(':')[0] as VoiceInfo['provider'],
+    gender: 'neutral',
+    accent: 'Your own',
+    age: 'middle-aged',
+    description:
+      clone.status === 'active'
+        ? 'cloned from your own voice'
+        : 'cloned from your own voice; not confirmed yet (POST /voice-clone/confirm to keep it)',
+    previewUrl: '/voice-clone/preview',
+  });
+
+  /** The voice in use, described for a response (a clone is always shown as "mine"). */
+  const describeVoice = async (spoken: { voice: string; own?: boolean }, clientId?: string): Promise<VoiceInfo | { id: string }> => {
+    const clone = activeClone(clientId);
+    if (spoken.own && clone) return ownVoiceInfo(clone);
+    return (await voices.find(spoken.voice).catch(() => undefined)) ?? { id: spoken.voice };
   };
 
   // Browse the voices: filter by gender / accent / provider or free text, then
@@ -1258,11 +1419,15 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
     if (!parsed.success) {
       return reply.code(400).send({ error: parsed.error.issues[0]?.message ?? 'invalid query' });
     }
-    const [list, everything] = await Promise.all([voices.listAll(parsed.data), voices.listAll()]);
+    const [found, everything] = await Promise.all([voices.listAll(parsed.data), voices.listAll()]);
     const notes = voices.notes();
+    const clone = auth.kind === 'client' ? auth.client.voiceClone : undefined;
+    const filtered = Boolean(parsed.data.gender || parsed.data.accent || parsed.data.provider || parsed.data.search);
+    const list = clone && !filtered ? [ownVoiceInfo(clone), ...found] : found;
+    const current = await resolveVoice(undefined, auth.kind === 'client' ? auth.client.id : undefined);
     return {
       count: list.length,
-      default: (await resolveVoice(undefined, auth.kind === 'client' ? auth.client.id : undefined)).voice,
+      default: current.own ? OWN_VOICE : current.voice,
       filters: voices.facets(everything),
       ...(notes.length > 0 ? { notes } : {}),
       voices: list,
@@ -1273,6 +1438,7 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
   app.get('/voices/:id/preview', async (req, reply) => {
     const auth = authenticate(req, reply);
     if (!auth) return;
+    if (isOwnVoice((req.params as { id: string }).id)) return sendClonePreview(auth, reply);
     const voice = await voices.find((req.params as { id: string }).id).catch(() => undefined);
     if (!voice) return reply.code(404).send({ error: 'unknown voice (GET /voices lists the choices)' });
     // Render through the same transport as calls: a public provider sample
@@ -1313,6 +1479,14 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
     if (!parsed.success) {
       return reply.code(400).send({ error: parsed.error.issues[0]?.message ?? 'invalid body' });
     }
+    if (isOwnVoice(parsed.data.voice)) {
+      const clone = auth.kind === 'client' ? activeClone(auth.client.id) : undefined;
+      if (auth.kind !== 'client' || !clone) {
+        return reply.code(400).send({ error: 'you have no cloned voice to switch to (see GET /voice-clone)' });
+      }
+      store.update(auth.client.id, { voice: OWN_VOICE });
+      return { voice: ownVoiceInfo(clone) };
+    }
     let voice = await voices.find(parsed.data.voice).catch(() => undefined);
     if (!voice) {
       return reply.code(400).send({ error: `unknown voice "${parsed.data.voice}" (GET /voices lists the choices)` });
@@ -1330,9 +1504,15 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
   app.get('/voice-config', async (req, reply) => {
     const auth = authenticate(req, reply);
     if (!auth) return;
-    const id = (await resolveVoice(undefined, auth.kind === 'client' ? auth.client.id : undefined)).voice;
+    const clientId = auth.kind === 'client' ? auth.client.id : undefined;
+    const spoken = await resolveVoice(undefined, clientId);
     const own = auth.kind === 'client' ? Boolean(auth.client.voice) : defaultVoiceOverride !== null;
-    return { voice: (await voices.find(id).catch(() => undefined)) ?? { id }, source: own ? 'configured' : 'server default' };
+    return {
+      voice: await describeVoice(spoken, clientId),
+      source: own ? 'configured' : 'server default',
+      // Whether "mine" can be chosen (POST /voice-config {"voice": "mine"}).
+      ...(auth.kind === 'client' ? { ownVoice: auth.client.voiceClone?.status ?? 'none' } : {}),
+    };
   });
 
   app.delete('/voice-config', async (req, reply) => {
@@ -1340,8 +1520,454 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
     if (!auth) return;
     if (auth.kind === 'client') store.update(auth.client.id, { voice: undefined });
     else defaultVoiceOverride = null;
-    const id = (await resolveVoice(undefined, auth.kind === 'client' ? auth.client.id : undefined)).voice;
-    return { voice: (await voices.find(id).catch(() => undefined)) ?? { id }, source: 'server default' };
+    const clientId = auth.kind === 'client' ? auth.client.id : undefined;
+    return { voice: await describeVoice(await resolveVoice(undefined, clientId), clientId), source: 'server default' };
+  });
+
+  // ---------- cloning the owner's own voice ----------
+  //
+  // Two ways to collect the speech, both ending in a voice only this client can
+  // use (as "mine"): a call the gateway places to the owner's number, or a
+  // recording the owner sends through their assistant. Either way the owner
+  // says, in their own voice, that they agree.
+
+  const cloning = deps.voiceCloning;
+  const cloneTts = cloning ? deps.realtime?.ttsFactories?.[cloning.provider.provider] : undefined;
+  /** Clients with a cloning call in progress. */
+  const enrolling = new Set<string>();
+  const recordingChallenges = new Map<string, { challenge: ConsentChallenge; expiresAt: number; attempts: number }>();
+  /** How each client's latest attempt ended, for the assistant to explain (not kept across restarts). */
+  const lastCloneAttempt = new Map<string, { at: string; method: 'call' | 'recording'; result: string; detail?: string }>();
+  const clonePreviews = new Map<string, { audio: Buffer; contentType: string }>();
+  const cloneDir = (clientId: string): string => path.join(dataDir, 'voice-clones', clientId);
+  const maskNumber = (n: string): string => `number ending ${n.slice(-4)}`;
+
+  const publicClone = (client: ClientRecord): Record<string, unknown> | null =>
+    client.voiceClone
+      ? {
+          status: client.voiceClone.status,
+          method: client.voiceClone.method,
+          createdAt: client.voiceClone.createdAt,
+          speechSeconds: client.voiceClone.speechSeconds,
+          isDefault: client.voiceClone.status === 'active' && isOwnVoice(client.voice),
+          previewUrl: '/voice-clone/preview',
+        }
+      : null;
+
+  /** Sends the 4xx/5xx itself; null when this caller cannot clone a voice right now. */
+  const cloningClient = (req: FastifyRequest, reply: FastifyReply): ClientRecord | null => {
+    const auth = authenticate(req, reply);
+    if (!auth) return null;
+    if (auth.kind !== 'client') {
+      reply.code(400).send({ error: 'a cloned voice belongs to one client: use a client token' });
+      return null;
+    }
+    if (!cloning || !cloneTts) {
+      reply.code(503).send({ error: 'voice cloning is not set up on this server' });
+      return null;
+    }
+    // Read fresh: the token lookup may predate an update made in this same request cycle.
+    return store.get(auth.client.id) ?? auth.client;
+  };
+
+  /** Why a new clone cannot be made now, or null. */
+  const cloneBlocked = async (): Promise<string | null> => {
+    try {
+      const capacity = await cloning!.provider.capacity();
+      if (!capacity.allowed) return 'the speech account\'s plan does not include voice cloning';
+      if (capacity.used >= capacity.limit) return `all ${capacity.limit} cloned-voice places on the speech account are in use; the operator needs to free one or upgrade the plan`;
+      return null;
+    } catch (error) {
+      return `the speech provider could not be reached (${(error as Error).message})`;
+    }
+  };
+
+  const deleteCloneAudio = async (voiceId: string): Promise<void> => {
+    clonePreviews.delete(voiceId);
+    await cloning?.provider.remove(voiceId.slice(voiceId.indexOf(':') + 1)).catch((error: Error) => {
+      console.warn(`voice clone ${voiceId} could not be deleted at the provider: ${error.message}`);
+    });
+  };
+
+  /** Record a newly made clone on its client, replacing (and deleting) any earlier one. */
+  const saveClone = async (
+    clientId: string,
+    made: { providerVoiceId: string; method: 'call' | 'recording'; keep: boolean; speechSeconds: number; consent: VoiceCloneRecord['consent'] },
+    sample: { data: Buffer; ext: string },
+  ): Promise<VoiceCloneRecord | null> => {
+    const client = store.get(clientId);
+    const voiceId = `${cloning!.provider.provider}:${made.providerVoiceId}`;
+    if (!client) {
+      // The client was removed while its voice was being made: nobody owns it.
+      await deleteCloneAudio(voiceId);
+      return null;
+    }
+    const previous = client.voiceClone;
+    try {
+      rmSync(cloneDir(clientId), { recursive: true, force: true });
+      mkdirSync(cloneDir(clientId), { recursive: true });
+      writeFileSync(path.join(cloneDir(clientId), `sample.${sample.ext}`), sample.data);
+    } catch (error) {
+      console.warn(`voice sample for ${clientId} could not be stored: ${(error as Error).message}`);
+    }
+    const record: VoiceCloneRecord = {
+      voiceId,
+      status: made.keep ? 'active' : 'pending',
+      method: made.method,
+      createdAt: new Date().toISOString(),
+      speechSeconds: made.speechSeconds,
+      consent: made.consent,
+    };
+    store.update(clientId, { voiceClone: record, ...(made.keep ? { voice: OWN_VOICE } : {}) });
+    if (previous && previous.voiceId !== voiceId) await deleteCloneAudio(previous.voiceId);
+    return record;
+  };
+
+  const removeClone = async (clientId: string): Promise<boolean> => {
+    const client = store.get(clientId);
+    if (!client?.voiceClone) return false;
+    await deleteCloneAudio(client.voiceClone.voiceId);
+    rmSync(cloneDir(clientId), { recursive: true, force: true });
+    store.update(clientId, { voiceClone: undefined, ...(isOwnVoice(client.voice) ? { voice: undefined } : {}) });
+    return true;
+  };
+
+  /** A new voice can take a moment before it will speak. */
+  const waitUntilSpeaks = async (providerVoiceId: string): Promise<void> => {
+    let last: Error | undefined;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await renderTtsLine(cloneTts!, providerVoiceId, 'Hello.', 8000);
+        return;
+      } catch (error) {
+        last = error as Error;
+        await new Promise((r) => setTimeout(r, 700));
+      }
+    }
+    throw new Error(`the new voice would not speak (${last?.message ?? 'unknown reason'})`);
+  };
+
+  const placeCloningCall = async (
+    client: ClientRecord,
+  ): Promise<{ ok: true; record: OrchestrationRecord } | { ok: false; code: number; error: string }> => {
+    const guide = cloning!.guideVoice;
+    const guideId = guide.slice(guide.indexOf(':') + 1);
+    try {
+      // The guide must be able to speak BEFORE the owner's phone rings.
+      await renderTtsLine(cloneTts!, guideId, 'Hello.');
+    } catch (error) {
+      return { ok: false, code: 424, error: `voice unavailable: ${(error as Error).message}` };
+    }
+    const started = await startCall(client.ownerNumber!, client.phoneNumber!);
+    if (!started.ok) return { ok: false, code: 424, error: started.error };
+    enrolling.add(client.id);
+
+    const record = createOrchestrationRecord({
+      id: started.callId,
+      direction: 'outbound',
+      clientId: client.id,
+      to: client.ownerNumber!,
+      from: client.phoneNumber!,
+      goal: 'Voice cloning call: record the owner, with their agreement, and make a copy of their voice.',
+      kind: 'voice-enrollment',
+    });
+
+    let agent: RealtimeAgent | undefined;
+    let over = false;
+    let sample: Uint8Array = new Uint8Array(0);
+    /** Voices made on this call that still exist at the provider. */
+    const made = new Set<string>();
+    const enrollment = new VoiceEnrollmentCall({
+      createVoice: async (speech) => {
+        const { voiceId } = await cloning!.provider.create({
+          name: `pgw ${client.id}`,
+          description: `Cloned on a call for phone gateway client ${client.id}`,
+          audio: mulawToWav(speech),
+          filename: 'voice.wav',
+          contentType: 'audio/wav',
+        });
+        made.add(voiceId);
+        sample = speech;
+        try {
+          await waitUntilSpeaks(voiceId);
+        } catch (error) {
+          made.delete(voiceId);
+          await deleteCloneAudio(`${cloning!.provider.provider}:${voiceId}`);
+          throw error;
+        }
+        if (!over) agent?.setTts({ stream: cloneTts!(voiceId), key: `${cloning!.provider.provider}:${voiceId}` });
+        return voiceId;
+      },
+      discardVoice: async (voiceId) => {
+        made.delete(voiceId);
+        if (!over) agent?.setTts({ stream: cloneTts!(guideId), key: guide });
+        await deleteCloneAudio(`${cloning!.provider.provider}:${voiceId}`);
+      },
+      targetSpeechMs: cloning!.targetSpeechMs,
+      tell: (text) => agent?.tell(text),
+    });
+
+    runOrchestrator(record, {
+      openingLine: ENROLLMENT_OPENING,
+      voice: guide,
+      tools: [],
+      silenceTimeoutMs: 20_000,
+      agent: {
+        systemPrompt: ENROLLMENT_PROMPT,
+        localTools: enrollment.tools(),
+        onCallerAudio: (mulaw, info) => enrollment.onCallerAudio(mulaw, info),
+        tuning: ENROLLMENT_TUNING,
+        onCreated: (created) => {
+          agent = created;
+        },
+      },
+      onDone: () => {
+        over = true;
+        enrolling.delete(client.id);
+        const outcome = enrollment.outcome();
+        const at = new Date().toISOString();
+        void (async () => {
+          if (outcome.voiceId && outcome.consent && made.has(outcome.voiceId)) {
+            const keep = outcome.decision === 'keep';
+            await saveClone(
+              client.id,
+              {
+                providerVoiceId: outcome.voiceId,
+                method: 'call',
+                keep,
+                speechSeconds: outcome.speechSeconds,
+                consent: { ...outcome.consent, orchestrationId: record.id },
+              },
+              { data: mulawToWav(sample), ext: 'wav' },
+            );
+            lastCloneAttempt.set(client.id, { at, method: 'call', result: keep ? 'kept' : 'undecided' });
+          } else {
+            // Nothing is kept from a call that did not end with a voice.
+            for (const voiceId of made) await deleteCloneAudio(`${cloning!.provider.provider}:${voiceId}`);
+            const result = outcome.failure ? 'failed' : outcome.decision === 'discard' ? 'discarded' : !outcome.consent ? 'no consent given' : 'ended before a voice was made';
+            lastCloneAttempt.set(client.id, { at, method: 'call', result, ...(outcome.failure ? { detail: outcome.failure } : {}) });
+          }
+        })().catch((error: Error) => console.error(`voice cloning call ${record.id} could not be settled: ${error.message}`));
+      },
+    });
+    return { ok: true, record };
+  };
+
+  const sendClonePreview = async (auth: Auth, reply: FastifyReply): Promise<unknown> => {
+    const clone = auth.kind === 'client' ? store.get(auth.client.id)?.voiceClone : undefined;
+    if (!clone || !cloning) return reply.code(404).send({ error: 'you have no cloned voice (see GET /voice-clone)' });
+    let preview = clonePreviews.get(clone.voiceId);
+    if (!preview) {
+      try {
+        preview = await cloning.provider.sample(clone.voiceId.slice(clone.voiceId.indexOf(':') + 1), ENROLLMENT_AUDITION);
+      } catch (error) {
+        return reply.code(424).send({ error: `could not render preview: ${(error as Error).message}` });
+      }
+      if (clonePreviews.size > 50) clonePreviews.clear();
+      clonePreviews.set(clone.voiceId, preview);
+    }
+    return reply.type(preview.contentType).header('cache-control', 'no-store').send(preview.audio);
+  };
+
+  // What the owner can do about a cloned voice, and where things stand.
+  app.get('/voice-clone', async (req, reply) => {
+    const auth = authenticate(req, reply);
+    if (!auth) return;
+    if (auth.kind !== 'client') return reply.code(400).send({ error: 'a cloned voice belongs to one client: use a client token' });
+    if (!cloning || !cloneTts) return { available: false, reason: 'voice cloning is not set up on this server', clone: null };
+    const client = store.get(auth.client.id) ?? auth.client;
+    const blocked = client.voiceClone ? null : await cloneBlocked();
+    const last = lastCloneAttempt.get(client.id);
+    return {
+      available: !blocked,
+      ...(blocked ? { reason: blocked } : {}),
+      clone: publicClone(client),
+      inProgress: enrolling.has(client.id),
+      ...(last ? { lastAttempt: last } : {}),
+      methods: {
+        call: client.ownerNumber && client.phoneNumber
+          ? { available: true, to: maskNumber(client.ownerNumber), about: 'a call of about three minutes; the voice is played back before the call ends' }
+          : {
+              available: false,
+              reason: client.phoneNumber
+                ? 'no owner phone number is on file for this account (the operator sets it; it cannot be supplied here)'
+                : 'this account has no phone number yet',
+            },
+        recording: { available: true, seconds: { minimum: 30, recommended: '60 to 90' }, formats: [...new Set(Object.values(RECORDING_TYPES))] },
+      },
+    };
+  });
+
+  // Start cloning. {"method": "call"} phones the owner now; {"method":
+  // "recording"} returns the sentence their recording must begin with.
+  app.post('/voice-clone', async (req, reply) => {
+    const client = cloningClient(req, reply);
+    if (!client) return;
+    const parsed = voiceCloneBodySchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'method must be "call" or "recording"' });
+    }
+    if (enrolling.has(client.id)) return reply.code(409).send({ error: 'a voice cloning call is already in progress' });
+    const blocked = await cloneBlocked();
+    if (blocked) return reply.code(503).send({ error: `a voice cannot be cloned right now: ${blocked}` });
+
+    if (parsed.data.method === 'recording') {
+      const challenge = makeChallenge();
+      const expiresAt = Date.now() + RECORDING_CHALLENGE_TTL_MS;
+      recordingChallenges.set(client.id, { challenge, expiresAt, attempts: 0 });
+      return {
+        method: 'recording',
+        phrase: challenge.phrase,
+        instructions:
+          'Ask the owner for ONE voice recording of 60 to 90 seconds. It must begin with the phrase above, read word for word; after that they just talk naturally about anything (their day, their work, a trip). ' +
+          'A quiet room, one take, nobody else speaking. Then send the audio file as the body of POST /voice-clone/recording.',
+        seconds: { minimum: 30, recommended: '60 to 90' },
+        expiresAt: new Date(expiresAt).toISOString(),
+      };
+    }
+
+    if (!client.phoneNumber) {
+      return reply.code(400).send({ error: 'no number registered: POST /numbers {"areaCode": "..."} first' });
+    }
+    if (!client.ownerNumber) {
+      return reply.code(412).send({
+        error: 'no owner phone number is on file for this account, so a cloning call cannot be placed. The operator sets it; it cannot be supplied here. Use {"method": "recording"} instead.',
+      });
+    }
+    if (await overCallQuota(client)) {
+      return reply.code(429).send({ error: `monthly call time limit reached (${client.limits.maxCallHoursPerMonth}h)` });
+    }
+    const placed = await placeCloningCall(client);
+    if (!placed.ok) return reply.code(placed.code).send({ error: placed.error });
+    return reply.code(202).send({
+      method: 'call',
+      orchestrationId: placed.record.id,
+      to: maskNumber(client.ownerNumber),
+      status: placed.record.status,
+      statusUrl: `/orchestrations/${placed.record.id}`,
+      next: 'Poll statusUrl until status is "ended", then GET /voice-clone for the result.',
+    });
+  });
+
+  // The owner's recording, as the raw request body (Content-Type: audio/...).
+  app.post('/voice-clone/recording', { bodyLimit: RECORDING_MAX_BYTES }, async (req, reply) => {
+    const client = cloningClient(req, reply);
+    if (!client) return;
+    const pending = recordingChallenges.get(client.id);
+    if (!pending || pending.expiresAt < Date.now()) {
+      recordingChallenges.delete(client.id);
+      return reply.code(409).send({ error: 'start with POST /voice-clone {"method": "recording"}: it gives the phrase the recording must begin with (valid for 30 minutes)' });
+    }
+    const type = String(req.headers['content-type'] ?? '').split(';')[0]!.trim().toLowerCase();
+    const ext = RECORDING_TYPES[type];
+    if (!ext || !Buffer.isBuffer(req.body)) {
+      return reply.code(415).send({ error: `send the audio file itself as the request body with its Content-Type (${Object.keys(RECORDING_TYPES).join(', ')})` });
+    }
+    const audio = req.body;
+    if (audio.length < 20_000) return reply.code(422).send({ error: 'the recording is too short: 60 to 90 seconds of speech is needed' });
+    if (enrolling.has(client.id)) return reply.code(409).send({ error: 'a voice cloning call is in progress' });
+    // Each try is transcribed: a phrase is good for a handful of recordings, not an endless stream.
+    if (++pending.attempts > RECORDING_MAX_ATTEMPTS) {
+      recordingChallenges.delete(client.id);
+      return reply.code(429).send({ error: 'too many recordings for this phrase: start again with POST /voice-clone {"method": "recording"}' });
+    }
+
+    let transcript: string;
+    try {
+      transcript = await cloning!.transcribe(audio, `recording.${ext}`);
+    } catch (error) {
+      return reply.code(424).send({ error: `the recording could not be read: ${(error as Error).message}` });
+    }
+    const consent = checkConsent(transcript, pending.challenge);
+    const at = new Date().toISOString();
+    const refuse = (code: number, result: string, error: string, extra: Record<string, unknown> = {}): unknown => {
+      lastCloneAttempt.set(client.id, { at, method: 'recording', result, detail: error });
+      return reply.code(code).send({ error, ...extra });
+    };
+    if (!consent.ok) {
+      return refuse(422, 'consent phrase not heard', `the recording must begin with the phrase, read word for word: ${consent.problem}`, {
+        phrase: pending.challenge.phrase,
+        heard: transcript.slice(0, 240),
+      });
+    }
+    const speechSeconds = Math.round(consent.wordCount / WORDS_PER_SECOND);
+    if (consent.wordCount < RECORDING_MIN_WORDS) {
+      return refuse(422, 'too short', `only about ${speechSeconds} seconds of speech were heard; 60 to 90 seconds makes a good copy. Ask for a longer recording (it must begin with the same phrase).`, {
+        phrase: pending.challenge.phrase,
+      });
+    }
+    const blocked = await cloneBlocked();
+    if (blocked) return refuse(503, 'failed', `a voice cannot be cloned right now: ${blocked}`);
+
+    let providerVoiceId: string;
+    try {
+      providerVoiceId = (
+        await cloning!.provider.create({
+          name: `pgw ${client.id}`,
+          description: `Cloned from a recording for phone gateway client ${client.id}`,
+          audio,
+          filename: `recording.${ext}`,
+          contentType: type,
+        })
+      ).voiceId;
+      await waitUntilSpeaks(providerVoiceId).catch(async (error: Error) => {
+        await deleteCloneAudio(`${cloning!.provider.provider}:${providerVoiceId}`);
+        throw error;
+      });
+    } catch (error) {
+      const message = (error as Error).message;
+      if (error instanceof CloneRefused) {
+        const canCall = Boolean(client.ownerNumber && client.phoneNumber);
+        return refuse(422, 'refused by the speech provider', `the voice could not be made from this recording: ${message}.`, {
+          suggestion: canCall
+            ? 'Offer the owner the call instead: POST /voice-clone {"method": "call"}.'
+            : 'A different recording (another device, a quieter room) may be accepted.',
+        });
+      }
+      return refuse(424, 'failed', `the voice could not be made: ${message}`);
+    }
+    recordingChallenges.delete(client.id);
+    await saveClone(
+      client.id,
+      { providerVoiceId, method: 'recording', keep: false, speechSeconds, consent: { at, words: transcript.slice(0, 300) } },
+      { data: audio, ext },
+    );
+    lastCloneAttempt.set(client.id, { at, method: 'recording', result: 'undecided' });
+    return reply.code(201).send({
+      clone: publicClone(store.get(client.id)!),
+      next: 'Let the owner hear it (GET /voice-clone/preview is an audio file). Then POST /voice-clone/confirm to keep it as the default voice, or DELETE /voice-clone to discard it.',
+    });
+  });
+
+  // The cloned voice saying a couple of sentences (an audio file).
+  app.get('/voice-clone/preview', async (req, reply) => {
+    const auth = authenticate(req, reply);
+    if (!auth) return;
+    return sendClonePreview(auth, reply);
+  });
+
+  // The owner heard their voice and wants it: it becomes the default voice.
+  app.post('/voice-clone/confirm', async (req, reply) => {
+    const client = cloningClient(req, reply);
+    if (!client) return;
+    if (!client.voiceClone) return reply.code(404).send({ error: 'you have no cloned voice (see GET /voice-clone)' });
+    store.update(client.id, { voiceClone: { ...client.voiceClone, status: 'active' }, voice: OWN_VOICE });
+    const last = lastCloneAttempt.get(client.id);
+    if (last?.result === 'undecided') lastCloneAttempt.set(client.id, { ...last, result: 'kept' });
+    const updated = store.get(client.id)!;
+    return { clone: publicClone(updated), voice: ownVoiceInfo(updated.voiceClone!) };
+  });
+
+  // Delete the cloned voice, at the speech provider and here.
+  app.delete('/voice-clone', async (req, reply) => {
+    const auth = authenticate(req, reply);
+    if (!auth) return;
+    if (auth.kind !== 'client') return reply.code(400).send({ error: 'a cloned voice belongs to one client: use a client token' });
+    if (enrolling.has(auth.client.id)) return reply.code(409).send({ error: 'a voice cloning call is in progress' });
+    recordingChallenges.delete(auth.client.id);
+    const removed = await removeClone(auth.client.id);
+    const clientId = auth.client.id;
+    return { removed, voice: await describeVoice(await resolveVoice(undefined, clientId), clientId) };
   });
 
   // Where the gateway pings this client when their calls need attention
@@ -1396,7 +2022,8 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
     }
     try {
       const client = store.create(parsed.data.name, parsed.data.phoneNumber);
-      return reply.code(201).send(client);
+      if (parsed.data.ownerNumber) store.update(client.id, { ownerNumber: parsed.data.ownerNumber });
+      return reply.code(201).send(store.get(client.id));
     } catch (error) {
       return reply.code(409).send({ error: (error as Error).message });
     }
@@ -1426,10 +2053,51 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
   app.delete('/clients/:id', async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
     const { id } = req.params as { id: string };
-    if (!store.remove(id)) return reply.code(404).send({ error: 'no such client' });
+    if (!store.get(id)) return reply.code(404).send({ error: 'no such client' });
+    // A cloned voice does not outlive the account it was made for.
+    await removeClone(id);
+    store.remove(id);
     // The number (if any) stays owned by the Twilio account; release it
     // separately via DELETE /numbers/:sid if it should stop billing.
     return { removed: id };
+  });
+
+  // The phone number of the person a client works for: the only number a
+  // voice-cloning call may dial. Operator-set, so an assistant cannot be
+  // talked into recording somebody else.
+  app.put('/clients/:id/owner-number', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    const { id } = req.params as { id: string };
+    const client = store.get(id);
+    if (!client) return reply.code(404).send({ error: 'no such client' });
+    const parsed = ownerNumberBodySchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.issues[0]?.message ?? 'invalid body' });
+    }
+    // A voice cloned from one person is not carried over to a different owner.
+    const changed = Boolean(client.ownerNumber && client.ownerNumber !== parsed.data.phoneNumber);
+    const cloneRemoved = changed ? await removeClone(id) : false;
+    store.update(id, { ownerNumber: parsed.data.phoneNumber });
+    return { id, ownerNumber: parsed.data.phoneNumber, ...(cloneRemoved ? { voiceCloneRemoved: true } : {}) };
+  });
+
+  app.delete('/clients/:id/owner-number', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    const { id } = req.params as { id: string };
+    if (!store.get(id)) return reply.code(404).send({ error: 'no such client' });
+    store.update(id, { ownerNumber: undefined });
+    return { id, ownerNumber: null };
+  });
+
+  // Every cloned voice and how full the speech account is (admin).
+  app.get('/voice-clones', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    const clones = store
+      .list()
+      .filter((c) => c.voiceClone)
+      .map((c) => ({ clientId: c.id, name: c.name, ...c.voiceClone }));
+    const capacity = cloning ? await cloning.provider.capacity().catch((error: Error) => ({ error: error.message })) : null;
+    return { available: Boolean(cloning && cloneTts), capacity, count: clones.length, clones };
   });
 
   // ---------- accounting ----------
