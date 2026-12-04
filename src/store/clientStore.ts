@@ -11,6 +11,8 @@ import type { EventStore } from './eventStore';
  */
 
 export interface InboundPolicy {
+  silenceTimeoutMs?: number;
+  silenceCheckIn?: string;
   goal: string;
   openingLine?: string;
   voice?: string;

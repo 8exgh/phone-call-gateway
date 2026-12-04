@@ -1,3 +1,4 @@
+import { shouldCheckIn } from '../orchestrator/silenceCheckIn';
 import WebSocket from 'ws';
 import {
   parseServerMessage,
@@ -37,6 +38,7 @@ export interface OrchestratorOptions {
   onToolTimeout?: (requestIds: string[]) => void;
   /** ms of caller silence (after our say completes) before re-engaging; 0 disables. */
   turnTimeoutMs?: number;
+  silenceCheckIn?: string;
   /**
    * Let the other side speak first when the call connects (a receptionist's
    * greeting, a phone menu). The opening (the line, or the LLM's) waits until
@@ -682,6 +684,10 @@ export class Orchestrator {
     if (timeoutMs <= 0 || this.finished || this.toolHoldActive) return;
     this.disarmSilenceTimer();
     this.silenceTimer = setTimeout(() => {
+      if (this.opts.silenceCheckIn) {
+        if (shouldCheckIn(this.turns, this.opts.silenceCheckIn)) this.say(this.opts.silenceCheckIn);
+        return;
+      }
       this.pendingUserTexts.push(
         '[The caller has been silent for a while. Briefly restate where things stand toward the objective, or ask the single next question you need. If the objective is done, say goodbye and HANGUP.]',
       );

@@ -123,11 +123,11 @@ describe('inbound calls', () => {
     gw = await startGateway();
     expect(((await (await fetch(`${gw.baseUrl}/inbound-config`)).json()) as { inbound: unknown }).inbound).toBeNull();
 
-    await post(`${gw.baseUrl}/inbound-config`, { goal: 'Take messages.' });
+    await post(`${gw.baseUrl}/inbound-config`, { goal: 'Take messages.', silenceTimeoutMs: 10000, silenceCheckIn: 'Still there?' });
     const set = (await (await fetch(`${gw.baseUrl}/inbound-config`)).json()) as {
       inbound: { goal: string };
     };
-    expect(set.inbound.goal).toBe('Take messages.');
+    expect(set.inbound).toMatchObject({goal:'Take messages.', silenceTimeoutMs:10000, silenceCheckIn:'Still there?'});
 
     await fetch(`${gw.baseUrl}/inbound-config`, { method: 'DELETE' });
     expect(((await (await fetch(`${gw.baseUrl}/inbound-config`)).json()) as { inbound: unknown }).inbound).toBeNull();

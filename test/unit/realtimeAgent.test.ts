@@ -458,6 +458,24 @@ describe('RealtimeAgent', () => {
     expect(call.line.hungUp).toBe(false);
   });
 
+  it.each([['Pat speaking.', true], ["I'll transfer you.", false]])('uses the ten-second check-in after %s', (words, expected) => {
+    const line = 'Hello, are you still there?';
+    const call = startCall({ turnTimeoutMs: 10_000, silenceCheckIn: line });
+    call.feed(speech(600));
+    call.feed(silence(160));
+    call.socket.emit({ type: 'input_audio_buffer.committed', item_id: 'dealer' });
+    call.socket.emit({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'dealer', transcript: words });
+    modelAnswers(call.socket, { audioMs: 400, text: 'Thank you.' });
+    call.feed(silence(700));
+    call.line.ackLastMark();
+    const responses = call.socket.count('response.create');
+    call.feed(silence(9800));
+    expect(call.socket.count('response.create')).toBe(responses);
+    call.feed(silence(400));
+    expect(call.socket.count('response.create')).toBe(responses + Number(expected));
+    if (expected) expect(JSON.stringify(call.socket.last('response.create'))).toContain(line);
+  });
+
   it('stops prompting a line that stays silent: two prompts, then goodbye and hang up', () => {
     const call = startCall({ turnTimeoutMs: 5000 });
     const prompt = (): void => {

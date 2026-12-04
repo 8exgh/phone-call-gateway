@@ -7,7 +7,7 @@ import path from 'node:path';
 import { buildRejectTwiml, buildStreamTwiml } from './telephony/twiml';
 import { areaCodeCandidates } from './telephony/areaCodes';
 import { EventStore } from './store/eventStore';
-import { ClientStore, type ClientRecord, type VoiceCloneRecord } from './store/clientStore';
+import { ClientStore, type ClientRecord, type InboundPolicy, type VoiceCloneRecord } from './store/clientStore';
 import {
   OrchestrationLog,
   type NotificationAttempt,
@@ -168,6 +168,7 @@ const orchestrationBodySchema = z.object({
   awaitGreeting: z.boolean().optional(),
   /** ms of silence after the agent speaks before it re-engages; default 15000, 0 never. */
   silenceTimeoutMs: z.number().int().min(0).max(120_000).optional(),
+  silenceCheckIn: z.string().trim().min(1).max(160).optional(),
   /** When the other side is heard but no words come through, the agent says it did not catch that. */
   promptOnUnclearSpeech: z.boolean().optional(),
 });
@@ -268,6 +269,8 @@ export const DEFAULT_TOOLS = [
 ];
 
 const inboundConfigBodySchema = z.object({
+  silenceTimeoutMs: z.number().int().min(0).max(120_000).optional(),
+  silenceCheckIn: z.string().trim().min(1).max(160).optional(),
   goal: z.string().min(1),
   openingLine: z.string().optional(),
   voice: z.string().optional(),
@@ -744,7 +747,7 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
   const orchestrations = new OrchestrationLog(eventStore);
 
   /** Runtime override of the standing inbound answering policy. */
-  let inboundConfig: { goal: string; openingLine?: string; voice?: string } | null =
+  let inboundConfig: InboundPolicy | null =
     config.inboundGoal
       ? { goal: config.inboundGoal, openingLine: config.inboundOpeningLine }
       : null;
@@ -910,6 +913,7 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
       tools?: z.infer<typeof toolDefSchema>[];
       awaitGreeting?: boolean;
       silenceTimeoutMs?: number;
+      silenceCheckIn?: string;
       promptOnUnclearSpeech?: boolean;
       /** The call speaks in the owner's cloned voice. */
       ownVoice?: boolean;
@@ -987,6 +991,7 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
             onToolRequest,
             onToolTimeout,
             turnTimeoutMs: opts.silenceTimeoutMs ?? 15_000,
+            silenceCheckIn: opts.silenceCheckIn,
             awaitGreeting: opts.awaitGreeting,
             onLlmError: (message) => orchestrations.error(record.id, `llm_failed: ${message}`),
             onError: (message) => orchestrations.error(record.id, message),
@@ -1033,6 +1038,7 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
           });
         },
         turnTimeoutMs: opts.silenceTimeoutMs ?? 15_000,
+        silenceCheckIn: opts.silenceCheckIn,
         awaitGreeting: opts.awaitGreeting,
         promptOnUnclearSpeech: opts.promptOnUnclearSpeech,
         onLlmError: (message) => orchestrations.error(record.id, `llm_failed: ${message}`),
@@ -1143,6 +1149,7 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
       tools: parsed.data.tools,
       awaitGreeting: parsed.data.awaitGreeting,
       silenceTimeoutMs: parsed.data.silenceTimeoutMs,
+      silenceCheckIn: parsed.data.silenceCheckIn,
       promptOnUnclearSpeech: parsed.data.promptOnUnclearSpeech,
     });
 
@@ -1321,6 +1328,8 @@ export async function buildServer(deps: ServerDeps, config: ServerConfig): Promi
     });
     runOrchestrator(record, {
       openingLine: policy.openingLine,
+      silenceTimeoutMs: policy.silenceTimeoutMs,
+      silenceCheckIn: policy.silenceCheckIn,
       voice: spoken.voice,
       ownVoice: spoken.own,
     });

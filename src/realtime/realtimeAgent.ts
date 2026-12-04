@@ -1,3 +1,4 @@
+import { shouldCheckIn } from '../orchestrator/silenceCheckIn';
 import type { CallSession, MediaTap } from '../call/callSession';
 import { decode as mulawDecode, encode as mulawEncode, MULAW_SILENCE } from '../audio/mulaw';
 import { FrameChunker, MULAW_FRAME_BYTES } from '../audio/frames';
@@ -143,6 +144,7 @@ export interface RealtimeAgentOptions {
   onToolTimeout?: (requestIds: string[]) => void;
   /** ms of silence after the agent finishes before it re-engages; 0 disables. */
   turnTimeoutMs?: number;
+  silenceCheckIn?: string;
   awaitGreeting?: boolean;
   greetingWaitMs?: number;
   dtmfFlushMs?: number;
@@ -1899,6 +1901,10 @@ export class RealtimeAgent implements MediaTap {
     this.silenceTimer = setTimeout(() => {
       this.silenceTimer = null;
       if (this.finished || this.playing || this.active || !this.pauseHandled) return;
+      if (this.opts.silenceCheckIn) {
+        if (!this.holding && shouldCheckIn(this.turns, this.opts.silenceCheckIn)) this.speak(this.opts.silenceCheckIn);
+        return;
+      }
       if (++this.unansweredPrompts > MAX_UNANSWERED_PROMPTS) {
         // Nobody is there (a voicemail, a dropped handset): do not keep talking to an empty line.
         this.note(`line silent after ${MAX_UNANSWERED_PROMPTS} prompts: hanging up`);
