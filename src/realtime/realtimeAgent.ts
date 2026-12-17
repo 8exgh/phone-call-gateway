@@ -232,7 +232,7 @@ export const CONTROL_TOOLS = [
     type: 'function',
     name: 'press_keys',
     description:
-      'Press phone keypad keys (for automated menus: "press 1 for..."). The tones are sent after anything you say in this turn.',
+      'Press phone keypad keys (for automated menus: "press 1 for..."). The keys are pressed after anything you say in this turn.',
     parameters: {
       type: 'object',
       properties: { digits: { type: 'string', description: 'Keys 0-9, *, #; w pauses half a second. Example: "1w2#"' } },
@@ -258,7 +258,7 @@ Turn-taking: the caller's audio reaches you in pieces, cut at every short pause,
 
 If the caller cuts you off, they did not want the rest of what you were saying: never pick it back up or repeat it. Respond to what they said instead. If they asked for or about something, answer exactly that, even if they began with "stop" or "wait". Only when "stop", "wait", "hold on" or the like is the whole of what they said do you simply hand them the floor in a few words ("Sure, go ahead.").
 
-Text in [square brackets] is a note from the phone system, not something the caller said; never read it aloud. "[caller pressed keys: ...]" tells you what they dialed. To press keys yourself (automated menus), call press_keys.
+Text in [square brackets] is a note from the phone system, not something the caller said; never read it aloud. "[caller pressed keys: ...]" tells you what they dialed. To press keys yourself (automated menus), call press_keys. If the menu starts over after you pressed a key, the key was not heard: press the same key again when the menu has finished.
 
 If you reach voicemail or an answering machine (a recording that asks you to leave a message, or says the person is unavailable), nobody is listening live: leave one short message saying who is calling and why, then call end_call in the same turn. Do not ask questions or wait for an answer.
 
@@ -432,6 +432,8 @@ export class RealtimeAgent implements MediaTap {
   private holding = false;
   private dtmfBuffer = '';
   private dtmfTimer: NodeJS.Timeout | null = null;
+  /** How often each key sequence has been pressed on this call. */
+  private keyPresses = new Map<string, number>();
 
   // tools
   private toolHoldActive = false;
@@ -1725,13 +1727,25 @@ export class RealtimeAgent implements MediaTap {
   private afterPlayback(reply: Reply): void {
     if (this.finished) return;
     if (reply.digitsAfter) {
-      const tones = mulawEncode(generateDtmf(reply.digitsAfter));
-      const chunker = new FrameChunker(MULAW_FRAME_BYTES, MULAW_SILENCE);
-      for (const frame of chunker.push(tones)) this.opts.session.tapWrite(frame);
-      const tail = chunker.flush();
-      if (tail) this.opts.session.tapWrite(tail);
-      this.turns.push({ role: 'agent', text: `[pressed ${reply.digitsAfter}]` });
-      this.note(`pressed ${reply.digitsAfter}`);
+      // Phone systems differ in what they hear: some only the carrier's own
+      // key signals, some only tones in the audio. Keys go through the
+      // carrier first; the same keys pressed again mean the menu did not
+      // hear them, so each repeat switches to the other way.
+      const digits = reply.digitsAfter;
+      const earlier = this.keyPresses.get(digits) ?? 0;
+      this.keyPresses.set(digits, earlier + 1);
+      const asTones = earlier % 2 === 1;
+      if (asTones) {
+        const tones = mulawEncode(generateDtmf(digits));
+        const chunker = new FrameChunker(MULAW_FRAME_BYTES, MULAW_SILENCE);
+        for (const frame of chunker.push(tones)) this.opts.session.tapWrite(frame);
+        const tail = chunker.flush();
+        if (tail) this.opts.session.tapWrite(tail);
+      } else {
+        this.opts.session.tapDigits(digits);
+      }
+      this.turns.push({ role: 'agent', text: `[pressed ${digits}]` });
+      this.note(`pressed ${digits}${asTones ? ' (as tones: the menu did not react to the key signal)' : ''}`);
     }
     if (reply.hangupAfter) {
       this.note('hangup (agent)');

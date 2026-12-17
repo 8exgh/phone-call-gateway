@@ -96,6 +96,17 @@ export class MediaSocket {
     });
   }
 
+  /**
+   * Press keypad keys through Twilio itself (0-9 A-D * #; w pauses half a
+   * second). Twilio plays them in order with the audio already written, and
+   * signals them to the far end the way a phone's own keypad does, which
+   * reaches phone menus that ignore tones played as audio.
+   */
+  sendDigits(digits: string): void {
+    if (!this.streamSid) return;
+    this.send({ event: 'dtmf', streamSid: this.streamSid, dtmf: { digits } });
+  }
+
   /** Twilio acks the mark (as an inbound mark event) once prior audio has played. */
   sendMark(name: string): void {
     if (!this.streamSid) return;

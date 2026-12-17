@@ -148,6 +148,11 @@ export class CallSession {
     this.mediaSocket?.writeMediaFrame(frame);
   }
 
+  /** Tap output: press keypad keys through the carrier, after everything written so far. */
+  tapDigits(digits: string): void {
+    this.mediaSocket?.sendDigits(digits);
+  }
+
   /** Tap output: ask Twilio to report (onMark) when everything written so far has played. */
   tapMark(name: string): void {
     this.mediaSocket?.sendMark(name);

@@ -30,6 +30,8 @@ export class FakeTwilioMediaClient {
   /** Outbound (gateway -> caller) mu-law frames, decoded from base64. */
   readonly capturedOutbound: Uint8Array[] = [];
   clearsReceived = 0;
+  /** Key sequences the gateway asked Twilio to press. */
+  digitsReceived: string[] = [];
   marksAcked = 0;
 
   private readonly ws: WebSocket;
@@ -97,7 +99,7 @@ export class FakeTwilioMediaClient {
   }
 
   private onMessage(raw: string): void {
-    let msg: { event?: string; media?: { payload?: string }; mark?: { name?: string } };
+    let msg: { event?: string; media?: { payload?: string }; mark?: { name?: string }; dtmf?: { digits?: string } };
     try {
       msg = JSON.parse(raw);
     } catch {
@@ -116,6 +118,9 @@ export class FakeTwilioMediaClient {
           this.pendingMarkAcks.push({ name: msg.mark.name, threshold: this.framesReceived });
           this.ackPlayedMarks();
         }
+        break;
+      case 'dtmf':
+        if (typeof msg.dtmf?.digits === 'string') this.digitsReceived.push(msg.dtmf.digits);
         break;
       case 'clear':
         this.clearsReceived++;

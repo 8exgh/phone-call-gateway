@@ -50,9 +50,13 @@ class FakeLine {
   written: Uint8Array[] = [];
   marks: string[] = [];
   clears = 0;
+  digits: string[] = [];
   hungUp = false;
   session(): CallSession {
     return {
+      tapDigits: (digits: string) => {
+        this.digits.push(digits);
+      },
       attachTap: (tap: MediaTap) => {
         this.tap = tap;
       },
@@ -388,6 +392,31 @@ describe('RealtimeAgent', () => {
     expect(call.line.hungUp).toBe(false);
     call.line.ackLastMark();
     expect(call.line.hungUp).toBe(true);
+  });
+
+  it('presses menu keys through the carrier, and as tones when the same key has to be pressed again', async () => {
+    const call = startCall();
+    const press = (): void => {
+      call.feed(speech(600));
+      call.feed(silence(160));
+      modelAnswers(call.socket, { calls: [{ name: 'press_keys', args: '{"digits":"1"}' }] });
+      call.feed(silence(700));
+    };
+    const played = call.line.written.length;
+    press();
+    expect(call.line.digits).toEqual(['1']);
+    expect(call.line.written.length).toBe(played);
+    // The menu played again: the key signal was not heard, so this time it is a tone in the audio.
+    press();
+    expect(call.line.digits).toEqual(['1']);
+    expect(call.line.written.length).toBeGreaterThan(played);
+    const withTone = call.line.written.length;
+    press();
+    expect(call.line.digits).toEqual(['1', '1']);
+    expect(call.line.written.length).toBe(withTone);
+    expect(call.timeline.filter((line) => line.startsWith('pressed 1'))).toHaveLength(3);
+    const result = await call.end();
+    expect(result.turns.filter((turn) => turn.text === '[pressed 1]')).toHaveLength(3);
   });
 
   it('brokers a tool call: holds the line, then answers with the result', async () => {
